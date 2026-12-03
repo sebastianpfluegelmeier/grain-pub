@@ -204,6 +204,15 @@ main.full-height-layout > #animation-view { grid-row: 1 / -1; grid-column: 1 / -
 .anim-checker { background: repeating-conic-gradient(var(--anim-checker-b) 0 25%, var(--anim-checker-a) 0 50%) 0 0 / 8px 8px; }
 .anim-canvas { display: grid; grid-template-columns: minmax(0, 1fr) minmax(168px, 208px); grid-template-rows: auto auto minmax(0, 1fr); overflow: hidden; }
 .anim-tools { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 0; padding: 4px 0; border-bottom: 1px dotted var(--line); }
+/* The row of tools and the row of options each sit in an .anim-row with an
+   arrow over either end, shown while the row has more that way and scrolling
+   it on a tap (anim-canvas.js). Rows only scroll on a touch screen; elsewhere
+   they wrap and the arrows stay hidden. */
+.anim-row { grid-column: 1 / -1; position: relative; min-width: 0; }
+.anim-more { position: absolute; top: 0; bottom: 1px; z-index: 1; display: flex; align-items: center; width: 40px; padding: 0 4px; border: 0; color: var(--text); }
+.anim-more[hidden] { display: none; }
+.anim-more[data-more="-1"] { left: 0; justify-content: flex-start; background: linear-gradient(to right, var(--bg) 45%, transparent); }
+.anim-more[data-more="1"] { right: 0; justify-content: flex-end; background: linear-gradient(to left, var(--bg) 45%, transparent); }
 .anim-tool-group { display: flex; gap: 2px; padding: 0 8px; }
 .anim-tool-group:first-child { padding-left: 0; }
 .anim-tool-group:not(:last-child) { border-right: 1px dotted var(--line); }
@@ -225,6 +234,8 @@ main.full-height-layout > #animation-view { grid-row: 1 / -1; grid-column: 1 / -
 .anim-options > * { min-height: 32px; }
 .anim-option { display: flex; flex-direction: row; align-items: center; gap: 8px; font-size: 11px; white-space: nowrap; }
 .anim-option input[type=number] { width: 44px; padding: 4px 2px; font-size: 12px; }
+/* The transform fields hold values such as −172.5 and 25600. */
+.anim-option input:is([data-float-angle], [data-float-scale]) { width: 56px; }
 .anim-option input[type=range] { width: 72px; }
 .anim-option output { min-width: 32px; color: var(--text); font: 11px var(--mono); }
 .anim-option select { padding: 4px 20px 4px 2px; font-size: 12px; }
@@ -236,6 +247,10 @@ main.full-height-layout > #animation-view { grid-row: 1 / -1; grid-column: 1 / -
 .anim-option button:hover:not(:disabled), .anim-zoom button:hover:not(:disabled) { color: var(--text); background: transparent; }
 .anim-segmented { gap: 12px; }
 .anim-segmented button[aria-pressed="true"] { color: var(--text); border-bottom-color: var(--accent); }
+/* Text choices and toggles (selection mode, Filled or Outline, Constrain,
+   Pixel-perfect): the one that is on is underlined, like a segmented icon. */
+.anim-choices { gap: 12px; }
+.anim-option button[aria-pressed="true"] { color: var(--text); border-bottom-color: var(--accent); }
 .anim-actions { gap: 16px; }
 .anim-option-hint { color: var(--muted); font-size: 11px; }
 .anim-stage { flex: 1; min-height: 0; position: relative; overflow: hidden; }
@@ -371,7 +386,7 @@ label.anim-property { flex-direction: row; color: var(--text); }
 /* The graph preview shows the playing frame only, and for a vector
    animation with parameters their sliders beside it. */
 .anim-canvas.previewing { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
-.anim-canvas.previewing :is(.anim-tools, .anim-colour-panel, .anim-settings), .anim-canvas.previewing .anim-vector-panel:not(:has(.anim-parameter)) { display: none; }
+.anim-canvas.previewing :is(.anim-row, .anim-tools, .anim-colour-panel, .anim-settings), .anim-canvas.previewing .anim-vector-panel:not(:has(.anim-parameter)) { display: none; }
 .anim-vector-canvas.previewing:has(.anim-parameter) { grid-template-columns: minmax(0, 1fr) minmax(200px, 244px); }
 .anim-vector-panel.previewing :is([data-shapes], [data-properties]) { display: none; }
 
@@ -384,47 +399,106 @@ label.anim-property { flex-direction: row; color: var(--text); }
   .anim-vector-panel { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); align-items: start; gap: 12px 20px; max-height: 220px; border-left: 0; border-top: 1px dotted var(--line); }
 }
 
-/* Frame timeline (6.5). */
-.anim-timeline-part { min-height: 0; }
-.anim-timeline-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 0 20px; flex-shrink: 0; min-height: 32px; border-bottom: 1px dotted var(--line); }
-.anim-timeline-title { margin: 0; font-size: 13px; font-weight: 500; white-space: nowrap; }
-.anim-timeline-title .anim-name, .anim-onion-choice select { text-transform: none; }
+/* Dope sheet (docs/animation-suite.md 6.1, 6.2): the bar, then the sheet.
+   Compact is one row of bar, the ruler and the active layer's row; Full is
+   as tall as its rows up to the cap its border sets. */
+.anim-timeline-part { min-height: 0; position: relative; }
+.anim-timeline-part.full { max-height: var(--anim-timeline-height, 200px); }
+.anim-timeline-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 0 16px; flex-shrink: 0; min-height: 32px; border-bottom: 1px dotted var(--line); }
+.anim-timeline-part.compact .anim-timeline-bar { flex-wrap: nowrap; height: 32px; overflow: hidden; }
 .anim-transport { display: flex; align-items: center; gap: 2px; }
 .anim-play { display: inline-flex; align-items: center; justify-content: center; width: 32px; height: 32px; padding: 7px; }
 .anim-step { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 32px; padding: 4px; color: var(--muted); }
 .anim-step:hover:not(:disabled) { color: var(--text); background: transparent; }
 .anim-play[aria-pressed="true"] { background: var(--accent); color: var(--bg); }
+.anim-readout { padding: 4px 2px; border: 0; border-bottom: 1px solid transparent; color: var(--muted); background: transparent; font: 11px var(--mono); white-space: nowrap; }
+.anim-readout:hover { color: var(--text); border-bottom-color: var(--muted); background: transparent; }
+.anim-readout-field { flex-direction: row; align-items: center; gap: 8px; font-size: 11px; white-space: nowrap; }
+.anim-readout-field input { width: 48px; padding: 4px 2px; font-size: 12px; }
+/* Shared with the keyframe timeline of vector animations. */
+.anim-timeline-title { margin: 0; font-size: 13px; font-weight: 500; white-space: nowrap; }
+.anim-timeline-title .anim-name { text-transform: none; }
 .anim-frame-count { color: var(--muted); font: 11px var(--mono); white-space: nowrap; }
 .anim-timeline-actions, .anim-onion { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 16px; }
 .anim-timeline-actions button, .anim-onion button { padding: 4px 0; border: 0; border-bottom: 1px solid transparent; color: var(--muted); background: transparent; font-size: 11px; }
 .anim-timeline-actions button:hover:not(:disabled), .anim-onion button:hover:not(:disabled) { color: var(--text); border-bottom-color: var(--muted); background: transparent; }
 .anim-timeline-actions .danger { color: var(--error-text); }
 .anim-onion button[aria-pressed="true"] { color: var(--text); border-bottom-color: var(--accent); }
+#anim-timeline .anim-onion, .anim-sheet-zoom, .anim-popover-row { display: flex; align-items: center; flex-wrap: nowrap; gap: 0 4px; }
 .anim-onion-choice { flex-direction: row; align-items: center; gap: 8px; font-size: 11px; white-space: nowrap; }
-.anim-onion-choice select { max-width: 200px; padding: 4px 20px 4px 2px; font-size: 12px; }
-.anim-strip { flex: 1; min-height: 0; display: flex; align-items: flex-start; gap: 8px; overflow-x: auto; overflow-y: hidden; padding: 6px 2px 4px; }
-.anim-strip[hidden] { display: none; }
-.anim-strip:focus { outline: none; }
-.anim-strip:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-/* A finger scrolls the strip; holding a frame still picks it up (anim-timeline.js). */
-.anim-thumb { flex: none; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 3px; border: 1px solid transparent; cursor: pointer; touch-action: pan-x; }
-.anim-thumb:hover { border-color: var(--line); }
-.anim-thumb[aria-selected="true"] { border-color: var(--accent); }
-.anim-thumb.picked { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 22%, transparent); }
-.anim-thumb.pinned .anim-thumb-number { color: rgb(24, 150, 84); font-weight: 700; }
-.anim-thumb.pinned .anim-thumb-number::before { content: "● "; }
-.anim-thumb.dragging { opacity: 0.5; }
-.anim-thumb.drop-before { box-shadow: -4px 0 0 -1px var(--accent); }
-.anim-thumb.drop-after { box-shadow: 4px 0 0 -1px var(--accent); }
-.anim-thumb-image { display: block; height: 48px; max-width: 96px; min-width: 16px; }
-.anim-thumb-image canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; object-fit: contain; }
-/* A row of dots across the top of a thumbnail; touch-action none lets a finger drag it without scrolling the strip. */
-.anim-thumb-grip { align-self: stretch; height: 9px; cursor: grab; touch-action: none; opacity: 0.55;
-  background: radial-gradient(circle, var(--muted) 1px, transparent 1.6px) center / 5px 5px repeat-x; }
-.anim-thumb-grip:hover, .anim-thumb.dragging .anim-thumb-grip { opacity: 1; }
-.anim-thumb-number { color: var(--muted); font: 10px var(--mono); }
+.anim-onion-choice select { max-width: 200px; padding: 4px 20px 4px 2px; font-size: 12px; text-transform: none; }
 .anim-timeline-empty { margin: 8px 0; color: var(--muted); font-size: 12px; }
 .anim-timeline-empty[hidden] { display: none; }
+/* The popovers open upwards over the drawing. */
+.anim-popover { position: absolute; z-index: 20; display: flex; flex-direction: column; align-items: stretch; gap: 8px; min-width: 176px; max-width: min(420px, 100%); max-height: 60vh; overflow: auto; padding: 8px 12px; border: 1px dotted var(--line); background: var(--bg); }
+.anim-popover[hidden] { display: none; }
+/* The cel menu has two columns, pairs side by side, so it stays short enough
+   to open above the dope sheet on a tablet on its side. */
+.anim-popover[data-kind="cel"] { display: grid; grid-template-columns: repeat(2, auto); gap: 0; padding: 4px 0; }
+.anim-popover [role="menuitem"] { padding: 6px 12px; border: 0; color: var(--text); background: transparent; font-size: 12px; text-align: left; white-space: nowrap; }
+.anim-popover [role="menuitem"]:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 8%, transparent); }
+.anim-popover .anim-popover-row { flex-wrap: wrap; gap: 8px 12px; }
+.anim-choice { display: inline-flex; align-items: center; gap: 6px; padding: 4px 0; border: 0; border-bottom: 1px solid transparent; color: var(--muted); background: transparent; font-size: 12px; white-space: nowrap; }
+.anim-choice:hover:not(:disabled) { color: var(--text); background: transparent; }
+.anim-choice[aria-pressed="true"] { color: var(--text); border-bottom-color: var(--accent); }
+.anim-popover input[data-repeat-until] { width: 56px; padding: 4px 2px; font-size: 12px; }
+.anim-popover-action { align-self: flex-start; font-size: 12px; }
+.anim-onion-opacity input { width: 96px; }
+.anim-onion-opacity output { min-width: 4ch; font: 11px var(--mono); }
+/* Use drawing…: 48 px thumbnails, the active layer's numbered first. */
+.anim-use-grid { display: grid; grid-template-columns: repeat(auto-fill, 48px); gap: 6px; min-width: 210px; }
+.anim-use-tile { position: relative; width: 48px; height: 48px; padding: 0; border: 1px solid var(--line); background: transparent; }
+.anim-use-tile.other { border-style: dotted; }
+.anim-use-tile[aria-current="true"] { border-color: var(--accent); }
+.anim-use-tile:disabled { opacity: 0.5; }
+.anim-use-tile canvas { display: block; width: 100%; height: 100%; object-fit: contain; image-rendering: pixelated; }
+.anim-use-tile span { position: absolute; right: 2px; bottom: 1px; padding: 0 2px; color: var(--text); background: var(--bg); font: 10px var(--mono); }
+.anim-use-tile span:empty { display: none; }
+
+/* The sheet scrolls itself (anim-dopesheet.js); --cell, --row, --ruler,
+   --header, --handle and --steps come from the sizes of 6.1 there. */
+.anim-sheet-host { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+.anim-sheet { flex: 1 1 auto; min-height: 0; overflow: hidden; touch-action: none; user-select: none; -webkit-user-select: none; }
+.anim-sheet[hidden], .anim-sheet [hidden] { display: none; }
+.anim-sheet:focus { outline: none; }
+.anim-sheet:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.anim-sheet-grid { position: relative; display: grid; width: max-content; grid-template-columns: var(--header) calc(var(--steps) * var(--cell)); grid-template-rows: var(--ruler); grid-auto-rows: var(--row); }
+.anim-sheet-corner, .anim-sheet-header { position: sticky; left: 0; grid-column: 1; background: var(--bg); border-right: 1px dotted var(--line); }
+.anim-sheet-corner { top: 0; z-index: 4; grid-row: 1; border-bottom: 1px dotted var(--line); }
+.anim-sheet-ruler { position: sticky; top: 0; z-index: 3; grid-column: 2; grid-row: 1; cursor: ew-resize; border-bottom: 1px dotted var(--line); color: var(--muted); font: 10px var(--mono);
+  background: var(--bg) repeating-linear-gradient(to right, var(--line) 0 1px, transparent 1px var(--cell)) left bottom / 100% 5px no-repeat; }
+.anim-sheet-ruler span { position: absolute; left: calc(var(--s) * var(--cell)); top: 2px; padding-left: 3px; pointer-events: none; }
+.anim-sheet-header { z-index: 2; display: flex; align-items: center; gap: 6px; min-width: 0; padding: 0 8px; border-bottom: 1px dotted var(--line); color: var(--muted); font-size: 12px; overflow: hidden; }
+.anim-sheet-header .anim-kind { display: inline-flex; flex: none; }
+.anim-layer-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-transform: none; }
+.anim-sheet-header select { width: 100%; min-width: 0; padding: 2px 16px 2px 0; font-size: 12px; text-transform: none; }
+.anim-sheet-lane { position: relative; grid-column: 2; border-bottom: 1px dotted var(--line);
+  background: repeating-linear-gradient(to right, transparent 0 calc(var(--cell) - 1px), color-mix(in srgb, var(--line) 45%, transparent) calc(var(--cell) - 1px) var(--cell)); }
+/* A run of equal cels is one block; its number is underlined when the
+   drawing is also shown elsewhere. */
+.anim-run { position: absolute; top: 3px; bottom: 3px; left: calc(var(--s) * var(--cell) + 1px); width: calc(var(--n) * var(--cell) - 2px); display: flex; align-items: center; gap: 4px; overflow: hidden;
+  border: 1px solid var(--line); background: color-mix(in srgb, var(--text) 7%, var(--bg)); color: var(--muted); font: 11px var(--mono); }
+.anim-run.empty { border-style: dashed; background: transparent; }
+.anim-run.shared .anim-run-number { text-decoration: underline; text-underline-offset: 2px; }
+.anim-run.pinned .anim-run-number { color: rgb(24, 150, 84); font-weight: 700; }
+.anim-run.outlined { outline: 1px dotted var(--text); outline-offset: 1px; }
+.anim-run-number { flex: none; padding: 0 3px; }
+.anim-run-thumb { display: block; flex: none; height: 100%; max-width: calc(100% - 3ch); }
+.anim-run-thumb canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; object-fit: contain; }
+.anim-sheet-playhead, .anim-sheet-selection, .anim-sheet-preview, .anim-sheet-drop { position: absolute; pointer-events: none; }
+.anim-sheet-playhead { z-index: 1; top: var(--ruler); bottom: 0; left: calc(var(--header) + var(--s) * var(--cell)); width: var(--cell); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.anim-sheet-selection, .anim-sheet-preview { z-index: 1; left: calc(var(--header) + var(--s) * var(--cell)); width: calc(var(--n) * var(--cell)); top: calc(var(--ruler) + var(--r) * var(--row)); }
+.anim-sheet-selection { height: calc(var(--rn) * var(--row)); border: 2px solid var(--accent); }
+.anim-sheet.held .anim-sheet-selection { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.anim-sheet-preview { height: var(--row); border: 2px dashed var(--accent); }
+.anim-sheet-drop { z-index: 1; top: var(--ruler); bottom: 0; left: calc(var(--header) + var(--s) * var(--cell) - 1px); width: 3px; background: var(--accent); }
+/* The exposure handle on the right edge of the selected run. */
+.anim-sheet-handle { position: absolute; z-index: 1; left: calc(var(--header) + var(--e) * var(--cell) - var(--handle) / 2); width: var(--handle); top: calc(var(--ruler) + var(--r) * var(--row)); height: var(--row); cursor: ew-resize; touch-action: none; }
+.anim-sheet-handle::after { content: ""; position: absolute; left: 50%; top: 22%; bottom: 22%; width: 4px; margin-left: -2px; background: var(--accent); }
+/* The dope sheet's border sets the cap of Full; Compact and the keyframe timeline have none. */
+.anim-divider[data-resize="timeline"] { grid-column: 1 / -1; grid-row: 2; cursor: row-resize; }
+.anim-divider[data-resize="timeline"]:hover::after { content: ""; position: absolute; background: var(--line); left: 45%; right: 45%; top: 3px; height: 2px; }
+#animation-view:has(#anim-timeline:is([hidden], .compact)) .anim-divider[data-resize="timeline"] { display: none; }
 
 /* Keyframe timeline (vector animations): a label column and a lane per row,
    the ruler on top. Every lane has its own playhead line; all of them follow
@@ -493,6 +567,8 @@ label.anim-property { flex-direction: row; color: var(--text); }
 .anim-dialog .field-grid label { margin: 0; }
 .anim-dialog[data-resize-dialog] .field-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .anim-dialog-note { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
+.anim-rate-choices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.anim-rate-choices button { font: 12px var(--mono); }
 .anim-anchors { margin: 12px 0 0; padding: 0; border: 0; }
 .anim-anchors legend { padding: 0; color: var(--muted); font-size: 11px; }
 .anim-anchor-grid { display: grid; grid-template-columns: repeat(3, 28px); gap: 4px; margin-top: 6px; }
@@ -515,6 +591,8 @@ label.anim-property { flex-direction: row; color: var(--text); }
    sizes above. */
 @media (pointer: coarse) {
   .anim-list-header, .anim-graph-toolbar, .anim-document, .anim-timeline-bar { min-height: 44px; height: auto; }
+  .anim-timeline-part.compact .anim-timeline-bar { height: 44px; }
+  .anim-timeline-part.full { max-height: var(--anim-timeline-height, 240px); }
   .anim-list-header h2, .anim-document-title h2, .anim-timeline-title { font-size: 15px; }
   .anim-document-title { line-height: 44px; }
   .anim-item-name { min-height: 44px; font-size: 14px; }
@@ -523,6 +601,17 @@ label.anim-property { flex-direction: row; color: var(--text); }
 
   /* Icon buttons. */
   :is(.anim-tools, .anim-guides) button { width: 40px; height: 40px; padding: 10px; }
+  /* One row for the tools and one for the guides and options, so the stage
+     keeps its height (6.1): what does not fit scrolls sideways under a
+     finger instead of wrapping onto another row. */
+  .anim-tools, .anim-settings { flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scrollbar-width: none; }
+  .anim-tools::-webkit-scrollbar, .anim-settings::-webkit-scrollbar { display: none; }
+  .anim-tool-group, .anim-options > * { flex-shrink: 0; }
+  .anim-options { flex: none; flex-wrap: nowrap; overflow: visible; }
+  /* The tool's own options come first, primary actions first; the guides,
+     which every tool shares, follow them. */
+  .anim-settings > .anim-options { order: -1; }
+  .anim-settings > .anim-guides { padding: 0 0 0 8px; border-right: 0; border-left: 1px dotted var(--line); }
   .anim-grid-step input { width: 48px; min-height: 40px; font-size: 16px; }
   .anim-stepper button, :is(.anim-tools, .anim-guides) .anim-stepper button { width: 36px; height: 40px; padding: 9px; }
   .studio-option { min-height: 44px; padding-top: 12px; padding-bottom: 12px; font-size: 14px; }
@@ -531,6 +620,7 @@ label.anim-property { flex-direction: row; color: var(--text); }
   .anim-options { gap: 0 12px; }
   .anim-option { gap: 6px; }
   .anim-option output { min-width: 0; }
+  .anim-option input:is([data-float-angle], [data-float-scale]) { width: 64px; }
   /* A symbol stands for the name of an option; the name stays for screen readers and as the tooltip. */
   .anim-option-name { font-size: 0; }
   .anim-option-name::before { content: attr(data-symbol); font-size: 17px; color: var(--muted); }
@@ -547,8 +637,8 @@ label.anim-property { flex-direction: row; color: var(--text); }
 
   /* Text buttons: the hit area grows, the underline style stays. */
   .anim-item-actions button, .anim-document-title button, .anim-panel-toggle, .anim-graph-toolbar button, .anim-details button,
-  .anim-option button, .anim-zoom button[data-canvas-fit], .anim-timeline-actions button, .anim-onion button, .anim-swatches-head button,
-  .anim-colour-swap, .anim-conflict button, .anim-dialog .dialog-actions button {
+  .anim-option button, .anim-zoom button[data-canvas-fit], .anim-readout, .anim-timeline-actions button, .anim-onion button, .anim-swatches-head button,
+  .anim-colour-swap, .anim-conflict button, .anim-dialog .dialog-actions button, .anim-rate-choices button {
     min-height: 44px; min-width: 40px; font-size: 13px;
   }
   .anim-item-actions { gap: 0 20px; }
@@ -556,7 +646,7 @@ label.anim-property { flex-direction: row; color: var(--text); }
   .anim-details .anim-details-selection h3 button { min-height: 40px; }
 
   /* Fields and labels. */
-  .anim-option, .anim-fps, .anim-onion-choice, .anim-preview-range, .anim-preview-rate, .anim-colour-control, .anim-hex,
+  .anim-option, .anim-fps, .anim-readout-field, .anim-onion-choice, .anim-preview-range, .anim-preview-rate, .anim-colour-control, .anim-hex,
   .anim-detail-new-edge label, .anim-detail-toggle span { font-size: 13px; }
   #animation-view :is(input[type=number], input:not([type]), select), .anim-dialog :is(input, select) { min-height: 40px; font-size: 15px; }
   .anim-detail-toggle { min-height: 40px; grid-template-columns: 22px auto; font-size: 14px; }
@@ -565,7 +655,7 @@ label.anim-property { flex-direction: row; color: var(--text); }
   .anim-options > * { min-height: 44px; }
   .anim-option input[type=range] { width: 88px; }
   .anim-preview-range input { width: 120px; }
-  .anim-graph-status, .anim-stage-footer, .anim-frame-count, .anim-thumb-number, .anim-document-size, .anim-item-error, .anim-preview-message { font-size: 12px; }
+  .anim-graph-status, .anim-stage-footer, .anim-frame-count, .anim-readout, .anim-document-size, .anim-item-error, .anim-preview-message { font-size: 12px; }
   .anim-stage-footer { height: 44px; padding: 0 4px; }
 
   /* Slider thumbs: a larger square on the same hairline track. */
@@ -580,11 +670,44 @@ label.anim-property { flex-direction: row; color: var(--text); }
   .anim-sv { height: 120px; }
   .anim-swatches { grid-template-columns: repeat(auto-fill, 36px); gap: 6px; }
   .anim-swatch { width: 36px; height: 36px; }
+  /* Beside the stage the panel has 361 px in landscape on a 1024 x 768 iPad,
+     so every control and a row of swatches fit: Save swatch joins the two
+     colours and the swap, and in an Image hex, hue and alpha drop the line of
+     their names (the field and the tracks show what they are; the names stay
+     for screen readers), and the square is lower. Matte and Field have room
+     for their names. Below a narrow stage the panel keeps its columns. */
+  @container (min-width: 481px) {
+    .anim-colour-panel { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto; align-content: start; gap: 6px 8px; padding-top: 6px; padding-bottom: 6px; }
+    .anim-colour-panel :is(.anim-colour-head, .anim-swatches-section, .anim-swatches-head) { display: contents; }
+    .anim-colour-panel > *, .anim-colour-panel :is(.anim-colour-head, .anim-swatches-section) > * { grid-column: 1 / -1; }
+    .anim-colour-panel .anim-colour-slots { grid-area: 1 / 1; }
+    .anim-colour-panel .anim-colour-swap { grid-area: 1 / 2; }
+    .anim-colour-panel [data-swatch-toggle] { grid-area: 1 / 4; align-self: start; }
+    .anim-colour-panel .anim-swatches-head h3 { display: none; }
+    .anim-colour-panel:has(.anim-sv) :is(.anim-hex, .anim-colour-control) { font-size: 0; gap: 0; }
+    .anim-colour-panel .anim-sv { height: 96px; }
+    .anim-colour-panel .anim-swatches { margin-top: 0; }
+    /* More swatches than fit scroll the panel: a shade over the edge with
+       more to show says so. The bg-coloured layers scroll with the content
+       and cover the shades once an end is reached. */
+    .anim-colour-panel {
+      --anim-shade: color-mix(in srgb, var(--text) 24%, transparent);
+      background:
+        linear-gradient(var(--bg) 40%, transparent) center top / 100% 24px no-repeat local,
+        linear-gradient(transparent, var(--bg) 60%) center bottom / 100% 24px no-repeat local,
+        linear-gradient(var(--anim-shade), transparent) center top / 100% 10px no-repeat scroll,
+        linear-gradient(transparent, var(--anim-shade)) center bottom / 100% 10px no-repeat scroll;
+    }
+  }
 
-  /* Frame thumbnails. */
-  .anim-thumb { min-width: 48px; padding: 4px; }
-  .anim-thumb-image { min-width: 36px; }
-  .anim-thumb-grip { height: 18px; background-size: 6px 6px; }
+  /* Dope sheet. */
+  #animation-view { grid-template-rows: minmax(200px, 1fr) 8px auto; }
+  .anim-sheet-header, .anim-sheet-header select, .anim-popover [role="menuitem"] { font-size: 14px; }
+  .anim-popover [role="menuitem"] { min-height: 44px; padding: 0 16px; }
+  .anim-choice, .anim-popover-action { min-height: 44px; font-size: 14px; }
+  .anim-onion-opacity input { width: 120px; }
+  .anim-onion-opacity output { font-size: 12px; }
+  .anim-run, .anim-sheet-ruler { font-size: 12px; }
 
   /* Graph: larger targets around the open outlet and along edges. The
      strokes are in screen pixels, so they do not grow with the zoom. */

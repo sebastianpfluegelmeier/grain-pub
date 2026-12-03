@@ -188,11 +188,47 @@ function copyShape(shape) {
 // unusable one gets a default instead of rejecting the file.
 const copyParameter = parameter => ({name: parameter.name, default: parameter.default, ...sliderRange(parameter.default, parameter.min, parameter.max)});
 
-// Decodes a file into the editor document of section 6.2. Frame ids are the
-// pool indices; every pool frame is kept, referenced or not. Image frames are
-// Uint8ClampedArray so they can back an ImageData directly. A vector file
-// decodes to {format: 'vector', width, height, parameters, nodes, edges with
-// length and shapes, nextNodeId, nextEdgeId, palette, pixels: empty Map}.
+// The layer a format 1 file holds implicitly, and the one a new document
+// starts with (docs/animation-suite.md 3.13).
+export function drawingLayer(id = 0, name = '') {
+  return {id, name, kind: 'drawing', guide: false, pivot: null, parent: null, values: {}, assignments: []};
+}
+
+// The editor document (docs/animation-suite.md 3.13) of format 1 pixel
+// metadata: one unnamed drawing layer whose cels are each edge's frames.
+// Frame ids are kept as they are, so they may be pool indices or any other
+// keys of `pixels`. Editor-only fields are ignored by the runtime, so missing
+// or malformed values get defaults here instead of rejecting a file Rust
+// accepts. The metadata is not validated; decodeAnimation does that first.
+export function docFromV1Metadata(meta, {format = 'image', width = 1, height = 1, pixels = new Map()} = {}) {
+  const nodes = nodesOf(meta);
+  const edges = meta.edges.map(edge => ({
+    id: edge.id, name: '', from: edge.from, to: edge.to,
+    bidirectional: edge.bidirectional, cancelable: edge.cancelable,
+    steps: edge.frames.length, content: [{layer: 0, hidden: false, tracks: {}, cels: edge.frames.slice()}],
+  }));
+  return {
+    format, width, height, fps: meta.fps,
+    parameters: [], layers: [drawingLayer(0)], nodes, edges, graphs: [],
+    nextNodeId: nextId(meta.next_node_id, nodes),
+    nextEdgeId: nextId(meta.next_edge_id, edges),
+    nextLayerId: 1, nextGraphId: 1,
+    palette: paletteOf(meta.palette),
+    pixels,
+  };
+}
+
+const coordinate = value => typeof value === 'number' && Number.isFinite(value) ? value : 0;
+const nodesOf = meta => meta.nodes.map(node => ({id: node.id, name: node.name, x: coordinate(node.x), y: coordinate(node.y)}));
+const nextId = (value, items) => Math.max(Number.isInteger(value) ? value : 0, ...items.map(item => item.id + 1));
+const paletteOf = palette => Array.isArray(palette) ? palette.filter(color => typeof color === 'string') : [];
+
+// Decodes a file into the editor document. Frame ids are the pool indices;
+// every pool frame is kept, referenced or not. Image frames are
+// Uint8ClampedArray so they can back an ImageData directly. A pixel file
+// decodes through docFromV1Metadata. A vector file decodes to {format:
+// 'vector', width, height, parameters, nodes, edges with length and shapes,
+// nextNodeId, nextEdgeId, palette, pixels: empty Map}.
 export function decodeAnimation(input) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
   const header = parseHeader(bytes);
@@ -209,57 +245,133 @@ export function decodeAnimation(input) {
     fail(`animation metadata is not valid JSON: ${error.message}`);
   }
   validateMetadata(meta, header.frameCount, header.format);
-  const vector = header.format === 'vector';
-  // Editor-only fields are ignored by the runtime, so missing or malformed
-  // values get defaults here instead of rejecting a file Rust accepts.
-  const coordinate = value => typeof value === 'number' && Number.isFinite(value) ? value : 0;
-  const nodes = meta.nodes.map(node => ({id: node.id, name: node.name, x: coordinate(node.x), y: coordinate(node.y)}));
-  const edges = meta.edges.map(edge => ({
-    id: edge.id, from: edge.from, to: edge.to,
-    bidirectional: edge.bidirectional, cancelable: edge.cancelable,
-    ...(vector ? {length: edge.length, shapes: edge.shapes.map(copyShape)} : {frames: edge.frames.slice()}),
-  }));
-  const nextId = (value, items) => Math.max(Number.isInteger(value) ? value : 0, ...items.map(item => item.id + 1));
   const Pixels = header.format === 'image' ? Uint8ClampedArray : Uint8Array;
   const pixels = new Map();
   const start = HEADER_LEN + header.metadataLength;
   for (let index = 0; index < header.frameCount; index++) {
     pixels.set(index, new Pixels(bytes.slice(start + index * size, start + (index + 1) * size).buffer));
   }
+  const {format, width, height} = header;
+  if (format !== 'vector') return docFromV1Metadata(meta, {format, width, height, pixels});
+  const nodes = nodesOf(meta);
+  const edges = meta.edges.map(edge => ({
+    id: edge.id, from: edge.from, to: edge.to,
+    bidirectional: edge.bidirectional, cancelable: edge.cancelable,
+    length: edge.length, shapes: edge.shapes.map(copyShape),
+  }));
   return {
-    format: header.format,
-    width: header.width,
-    height: header.height,
-    ...(vector ? {parameters: meta.parameters.map(copyParameter)} : {fps: meta.fps}),
+    format, width, height,
+    parameters: meta.parameters.map(copyParameter),
     nodes,
     edges,
     nextNodeId: nextId(meta.next_node_id, nodes),
     nextEdgeId: nextId(meta.next_edge_id, edges),
-    palette: Array.isArray(meta.palette) ? meta.palette.filter(color => typeof color === 'string') : [],
+    palette: paletteOf(meta.palette),
     pixels,
   };
 }
 
-// Encodes an editor document. Pool indices follow first use in edge order and
-// frame order, so a frame id used twice is stored once; unreferenced frames
-// are dropped. A vector document has no frames and keeps `doc.pixels` empty.
+// What keeps a pixel document from format 1 (docs/animation-suite.md 3.2),
+// in the order the save notice lists them, with the notice's text.
+export const V2_REASONS = {
+  'layers': 'a second layer',
+  'layer-name': 'a layer name',
+  'guide': 'a guide layer',
+  'pivot': 'a pivot',
+  'parent': 'a parent layer',
+  'rest-values': 'rest values',
+  'assignments': 'parameter assignments',
+  'motion': 'motion keys',
+  'empty-cels': 'empty cels',
+  'hidden': 'a layer hidden on an edge',
+  'edge-name': 'an edge name',
+  'parameters': 'parameters',
+  'subgraphs': 'subgraphs',
+};
+
+// The codes of V2_REASONS that apply to `doc`, in that order. Layers and
+// edges are those of the main graph; anything in a subgraph is covered by
+// `subgraphs`. `layers` also covers a single layer that is not a drawing
+// layer, and content for a layer other than the single one. `empty-cels`
+// covers a drawing layer without content on an edge, which shows nothing.
+// A vector document has none: it is always format 1.
+export function v2Reasons(doc) {
+  if (doc.format === 'vector') return [];
+  const layers = doc.layers ?? [], edges = doc.edges ?? [];
+  const entries = edges.flatMap(edge => edge.content ?? []);
+  const known = new Set(layers.map(layer => layer.id));
+  const drawing = layers.filter(layer => layer.kind === 'drawing');
+  const filled = edge => layer => {
+    const cels = (edge.content ?? []).find(entry => entry.layer === layer.id)?.cels;
+    return Array.isArray(cels) && !cels.includes(null);
+  };
+  const found = {
+    'layers': layers.length !== 1 || layers[0].kind !== 'drawing' || entries.some(entry => !known.has(entry.layer)),
+    'layer-name': layers.some(layer => layer.name !== ''),
+    'guide': layers.some(layer => layer.guide),
+    'pivot': layers.some(layer => layer.pivot != null),
+    'parent': layers.some(layer => layer.parent != null),
+    'rest-values': layers.some(layer => Object.keys(layer.values ?? {}).length > 0),
+    'assignments': layers.some(layer => (layer.assignments ?? []).length > 0),
+    'motion': entries.some(entry => Object.keys(entry.tracks ?? {}).length > 0),
+    'empty-cels': edges.some(edge => !drawing.every(filled(edge))),
+    'hidden': entries.some(entry => entry.hidden),
+    'edge-name': edges.some(edge => (edge.name ?? '') !== ''),
+    'parameters': (doc.parameters ?? []).length > 0,
+    'subgraphs': (doc.graphs ?? []).length > 0,
+  };
+  return Object.keys(V2_REASONS).filter(code => found[code]);
+}
+
+// Whether format 1 holds the pixel document exactly (3.2), so it is saved as
+// today's bytes.
+export function isV1Representable(doc) {
+  return FORMAT_BYTES[doc.format] > 0 && v2Reasons(doc).length === 0;
+}
+
+// The drawings of a pixel document in pool order (3.12): graphs (main, then
+// subgraphs in order), their edges in order, the content of their drawing
+// layers in layer order, and cels in step order, each drawing once. Clip
+// cels are child steps, not drawings, and are skipped like empty cels.
+export function poolOrder(doc) {
+  const pool = new Set();
+  for (const graph of [doc, ...(doc.graphs ?? [])]) {
+    const drawing = (graph.layers ?? []).filter(layer => layer.kind === 'drawing').map(layer => layer.id);
+    for (const edge of graph.edges) {
+      for (const layer of drawing) {
+        const cels = edge.content?.find(entry => entry.layer === layer)?.cels ?? [];
+        for (const id of cels) if (id !== null) pool.add(id);
+      }
+    }
+  }
+  return [...pool];
+}
+
+// Encodes an editor document. Pool indices follow first use (poolOrder), so
+// a frame id used twice is stored once; unreferenced frames are dropped. A
+// vector document has no frames and keeps `doc.pixels` empty. This build
+// writes format 1 only, so a pixel document must be v1-representable.
 export function encodeAnimation(doc) {
   const formatByte = FORMAT_BYTES[doc.format] ?? fail(`unknown animation pixel format ${doc.format}`);
   for (const label of ['width', 'height']) {
     if (!integerIn(doc[label], 1, MAX_SIDE)) fail(`animation ${label} ${doc[label]} is outside 1..${MAX_SIDE}`);
   }
   if (doc.format === 'vector') return encodeVector(doc);
-  const pool = new Map();
-  for (const edge of doc.edges) {
-    for (const frame of edge.frames) if (!pool.has(frame)) pool.set(frame, pool.size);
-  }
+  if (!isV1Representable(doc)) fail('This animation uses layers, which this build cannot save.');
+  const layer = doc.layers[0].id;
+  const framesOf = edge => {
+    const cels = edge.content.find(entry => entry.layer === layer).cels;
+    if (cels.length !== edge.steps) fail(`animation edge ${edge.id} has ${cels.length} cels for ${edge.steps} steps`);
+    return cels;
+  };
+  const pool = new Map(poolOrder(doc).map((frame, index) => [frame, index]));
   const meta = {
     fps: doc.fps,
     nodes: doc.nodes.map(node => ({id: node.id, name: node.name, x: node.x ?? 0, y: node.y ?? 0})),
     edges: doc.edges.map(edge => ({
       id: edge.id, from: edge.from, to: edge.to,
       bidirectional: edge.bidirectional, cancelable: edge.cancelable,
-      frames: edge.frames.map(frame => pool.get(frame)),
+      frames: framesOf(edge).map(frame => pool.get(frame)),
     })),
     next_node_id: doc.nextNodeId,
     next_edge_id: doc.nextEdgeId,

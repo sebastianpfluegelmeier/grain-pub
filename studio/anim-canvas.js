@@ -6,10 +6,16 @@
 // and recorded at pointer up with the copy taken at pointer down.
 
 import {surface, createStroke, resetStroke, stamp, stampBrush, BRUSH_TYPES, brushType, findCorner, findEdges, stampBlur, stampDisplace, strokeLine, strokeRect,
-  drawGradient, floodFill, pick, rectFrom, clipRect, copyRect, clearRect, paste, moveRect, shift, flip, rotate, canRotate, toRGBA, addGhost,
-  footprint, inside, paintTargets, MIN_BRUSH, MAX_BRUSH, VALUE_MODES, TWEEN_MODES, toHex, decodeValue} from './anim-paint.js';
+  strokeEllipse, shapeBox, drawGradient, floodFill, pick, rectFrom, paste, shift, flip, rotate, canRotate, toRGBA, addGhost,
+  footprint, inside, paintTargets, MIN_BRUSH, MAX_BRUSH, VALUE_MODES, TWEEN_MODES, toHex, decodeValue,
+  SELECTION_MODES, createMask, rectMask, invertMask, combineMasks, maskBounds, maskOutline, lassoMask, addPolygonPoint, wandMask,
+  copyMasked, clearMasked, pastedMask, moveMasked, replaceColour, REPLACE_SCOPES, replaceTargets, CHANNELS} from './anim-paint.js';
+import {quantizedInverse, transformSurface, transformMask} from './anim-compose.js';
+import {HANDLES, MIN_SCALE, MAX_SCALE, hitRadius, startTransform, transformMatrix, handlePositions, hitHandle, onPivot, beginDrag, dragTransform,
+  flipTransform, turnTransform} from './anim-handles.js';
 import {createColourPicker} from './anim-colour.js';
-import {edgeById, blankFrame, tweenSpan, tweenEdge} from './anim-model.js';
+import {poolOrder} from './anim-format.js';
+import {edgeById, celsOf, blankFrame, tweenSpan, tweenEdge} from './anim-model.js';
 import {icon} from './icons.js';
 
 export const ZOOM_MIN = 0.1;
@@ -45,43 +51,80 @@ const TEXT_TARGETS = 'input,textarea,select,[contenteditable],dialog';
 // how pointer input drives them:
 // - stroke: stamps along the pointer path; `stamp(stroke, x, y, size,
 //   strength)` defaults to the brush stamp of anim-paint.js.
-// - drag: `draw(stroke, from, to)` is redrawn from the frame as it was at
-//   pointer down on every move, so the shape previews in place.
-// - fill, pick, select, shift and action have their own handling below.
+// - drag: `draw(stroke, from, to, outline)` is redrawn from the frame as it
+//   was at pointer down on every move, so the shape previews in place. `box`
+//   shapes draw in the box between the two corners, which Constrain and From
+//   centre reshape; `outline` is their Filled or Outline choice.
+// - fill, replace and wand act on a tap; pick, select, lasso, transform,
+//   shift and action have their own handling below.
 // `paint` tools erase with the right button (unless `noErase`) and pick a
-// colour with Alt. `options` lists the controls shown in the options bar:
-// size, shape, opacity, pressure, density (dither), values (value modes),
-// clipboard and tween. The scope control is shown for every tool that edits
-// frames.
+// colour with Alt. `mirror` tools paint again across the mirror axes.
+// `options` lists the controls shown in the options bar: type, size, shape,
+// opacity, density (dither), pixel-perfect, lock (lock transparency),
+// fill-style, box, tolerance, contiguous, replace-scope, lasso, selection
+// (modes, all, none, invert), clipboard, transform and tween.
 export const TOOL_GROUPS = [
   {id: 'brushes', label: 'Brushes'},
   {id: 'shapes', label: 'Shapes and fill'},
   {id: 'retouch', label: 'Retouch'},
   {id: 'frame', label: 'Selection and frames'},
 ];
-const BRUSH_OPTIONS = ['size', 'shape', 'opacity'];
+const BRUSH_OPTIONS = ['size', 'shape', 'opacity', 'lock'];
 // The pen and the eraser choose a brush type instead of a shape; the type's
 // own options (density) are added when it has them.
 const TYPED_OPTIONS = ['type', 'size', 'opacity'];
+const SHAPE_OPTIONS = ['fill-style', 'size', 'opacity', 'box', 'lock'];
+const SELECTION_OPTIONS = ['selection', 'clipboard'];
 export const TOOLS = [
-  {id: 'pen', group: 'brushes', label: 'Pen', key: 'B', icon: 'pen', kind: 'stroke', paint: true, stamp: stampBrush, options: TYPED_OPTIONS},
-  {id: 'eraser', group: 'brushes', label: 'Eraser', key: 'E', icon: 'eraser', kind: 'stroke', paint: true, erase: true, stamp: stampBrush, options: TYPED_OPTIONS},
-  {id: 'line', group: 'shapes', label: 'Line', key: 'L', icon: 'line', kind: 'drag', paint: true, options: ['size', 'shape', 'opacity'],
+  {id: 'pen', group: 'brushes', label: 'Pen', key: 'B', icon: 'pen', kind: 'stroke', paint: true, mirror: true, stamp: stampBrush, options: [...TYPED_OPTIONS, 'pixel-perfect', 'lock']},
+  {id: 'eraser', group: 'brushes', label: 'Eraser', key: 'E', icon: 'eraser', kind: 'stroke', paint: true, mirror: true, erase: true, stamp: stampBrush, options: TYPED_OPTIONS},
+  {id: 'line', group: 'shapes', label: 'Line', key: 'L', icon: 'line', kind: 'drag', paint: true, mirror: true, options: ['size', 'shape', 'opacity', 'lock'],
     draw: (stroke, from, to) => { stroke.gradient = {from, to};strokeLine(stroke, from, to); }},
-  {id: 'rectangle', group: 'shapes', label: 'Filled rectangle', key: 'R', icon: 'rectangle', kind: 'drag', paint: true, options: ['opacity'],
-    draw: (stroke, from, to) => strokeRect(stroke, from, to)},
-  {id: 'gradient', group: 'shapes', label: 'Gradient', icon: 'gradient', kind: 'drag', paint: true, noErase: true, options: ['opacity'],
+  {id: 'rectangle', group: 'shapes', label: 'Rectangle', key: 'R', icon: 'rectangle', kind: 'drag', paint: true, mirror: true, box: true, options: SHAPE_OPTIONS,
+    draw: (stroke, from, to, outline) => strokeRect(stroke, from, to, {outline})},
+  {id: 'ellipse', group: 'shapes', label: 'Ellipse', key: 'U', icon: 'circle', kind: 'drag', paint: true, mirror: true, box: true, options: SHAPE_OPTIONS,
+    draw: (stroke, from, to, outline) => strokeEllipse(stroke, from, to, {filled: !outline})},
+  {id: 'gradient', group: 'shapes', label: 'Gradient', icon: 'gradient', kind: 'drag', paint: true, noErase: true, options: ['opacity', 'lock'],
     draw: (stroke, from, to) => drawGradient(stroke, from, to), hint: 'Drag from where the first colour starts to where the second colour ends.'},
-  {id: 'fill', group: 'shapes', label: 'Fill', key: 'G', icon: 'bucket', kind: 'fill', paint: true, options: ['opacity']},
-  {id: 'blur', group: 'retouch', label: 'Blur and smudge', icon: 'blur', kind: 'stroke', stamp: stampBlur, options: BRUSH_OPTIONS,
+  {id: 'fill', group: 'shapes', label: 'Fill', key: 'G', icon: 'bucket', kind: 'fill', paint: true, options: ['tolerance', 'contiguous', 'opacity', 'lock']},
+  {id: 'blur', group: 'retouch', label: 'Blur and smudge', icon: 'blur', kind: 'stroke', mirror: true, stamp: stampBlur, options: BRUSH_OPTIONS,
     hint: 'Softens what is under the brush; opacity sets how far each pixel moves towards its neighbours.'},
-  {id: 'displace', group: 'retouch', label: 'Soft displace', icon: 'displace', kind: 'stroke', stamp: stampDisplace, options: BRUSH_OPTIONS,
+  {id: 'displace', group: 'retouch', label: 'Soft displace', icon: 'displace', kind: 'stroke', mirror: true, stamp: stampDisplace, options: BRUSH_OPTIONS,
     hint: 'Drag to push pixels along the stroke; the push fades towards the brush edge.'},
+  {id: 'replace', group: 'retouch', label: 'Replace colour', icon: 'paint-roller', kind: 'replace', options: ['tolerance', 'replace-scope', 'lock'],
+    hint: 'Tap a colour: the pixels within the tolerance become the first colour.'},
   {id: 'eyedropper', group: 'frame', label: 'Eyedropper', key: 'I', icon: 'eyedropper', kind: 'pick', options: []},
-  {id: 'select', group: 'frame', label: 'Select', key: 'M', icon: 'selection', kind: 'select', options: ['clipboard']},
+  {id: 'select', group: 'frame', label: 'Rectangle select', key: 'M', icon: 'selection', kind: 'select', options: SELECTION_OPTIONS},
+  {id: 'lasso', group: 'frame', label: 'Lasso', key: 'Q', icon: 'lasso', kind: 'lasso', options: ['lasso', ...SELECTION_OPTIONS]},
+  {id: 'wand', group: 'frame', label: 'Magic wand', key: 'W', icon: 'magic-wand', kind: 'wand', options: ['tolerance', 'contiguous', ...SELECTION_OPTIONS]},
+  {id: 'transform', group: 'frame', label: 'Transform selection', key: 'T', icon: 'bounding-box', kind: 'transform', options: ['transform']},
   {id: 'shift', group: 'frame', label: 'Shift the frame', icon: 'arrows-move', kind: 'shift', options: []},
   {id: 'tween', group: 'frame', label: 'Tween', icon: 'tween', kind: 'action', options: ['tween']},
 ];
+// Tools that act where a tap lands. A finger waits for its release, so a
+// second finger can still pan.
+const TAP_KINDS = new Set(['fill', 'wand', 'replace']);
+// How close, in screen pixels, a tap must come to the first corner of a
+// polygon lasso to close it: a fine pointer, and a finger.
+const CLOSE_REACH = {fine: 10, coarse: 22};
+// A tap of two fingers undoes and one of three redoes (6.11) when every finger
+// lands within TAP_LAND_MS and lifts within TAP_LIFT_MS of the first and none
+// moves more than TAP_TRAVEL screen pixels.
+const TAP_LAND_MS = 150, TAP_LIFT_MS = 300, TAP_TRAVEL = 10;
+// A press held this long on the crosshair of a transform box, moving less
+// than TOUCH_DRAW_THRESHOLD, grabs the pivot even where the box is too small
+// on screen for a plain press to (anim-handles.js pivotGrabbable).
+export const PIVOT_HOLD_MS = 500;
+// The marching ants step every this many milliseconds while a selection
+// shows. An outline of more segments than ANTS_MAX_SEGMENTS would slow every
+// paint of a tablet (some 50 ms each at 5000), so it is drawn as a tint.
+const ANTS_MS = 160, ANTS_MAX_SEGMENTS = 4000;
+// The arrows over the ends of a scrolling row are this wide (anim-view.css);
+// a tap on one scrolls the row by its width less both arrows, at least
+// ROW_SCROLL_MIN pixels.
+const ROW_ARROW_WIDTH = 40, ROW_SCROLL_MIN = 80;
+// The status line while an erase meets lock transparency, which keeps alpha.
+const LOCKED_ERASE = 'Lock transparency keeps alpha, so nothing is erased while it is on.';
 export const SCOPES = [
   ['frame', 'This frame'],
   ['nearby', 'Nearby frames'],
@@ -137,33 +180,47 @@ const toolById = id => TOOLS.find(tool => tool.id === id) ?? TOOLS[0];
 
 // `onInteract()` runs before the canvas changes a frame (the timeline stops
 // playback); `onTogglePlay()` when Space is tapped without panning; `ghosts()`
-// returns the onion ghosts to show as [{id, side, distance}].
-export function createAnimationCanvas({parent, session, onInteract = () => {}, onTogglePlay = () => {}, ghosts = () => [], storage = null}) {
+// returns the onion ghosts to show as [{id, side, distance}], and
+// `ghostStyle()` how to draw them: {opacity} in percent scales the strengths
+// and {colour: 'true'} draws them untinted (docs/animation-suite.md 6.2).
+export function createAnimationCanvas({parent, session, onInteract = () => {}, onTogglePlay = () => {}, ghosts = () => [],
+  ghostStyle = () => ({}), storage = null}) {
   parent.classList.add('anim-canvas');
+  // An arrow over each end of a row, shown while the row has more that way (updateRows).
+  const arrows = what => [[-1, 'caret-left', 'left'], [1, 'caret-right', 'right']].map(([direction, name, side]) =>
+    `<button class="anim-more" data-more="${direction}" tabindex="-1" hidden aria-label="Scroll the ${what} ${side}" title="Scroll the ${what} ${side}">${icon(name)}</button>`).join('');
   parent.innerHTML = `
-    <div class="anim-tools" role="toolbar" aria-label="Tools" aria-orientation="horizontal">
-      ${TOOL_GROUPS.map(group => `<div class="anim-tool-group" role="group" aria-label="${group.label}">
-        ${TOOLS.filter(tool => tool.group === group.id).map(tool => `<button data-tool="${tool.id}" aria-pressed="false" aria-label="${tool.label}" title="${tool.label}${tool.key ? ` (${tool.key})` : ''}">${icon(tool.icon)}</button>`).join('')}
-      </div>`).join('')}
-      <div class="anim-tool-group" role="group" aria-label="Transform the frame">
-        <button data-transform="flip-x" aria-label="Flip the frame horizontally" title="Flip the frame horizontally">${icon('flip-horizontal')}</button>
-        <button data-transform="flip-y" aria-label="Flip the frame vertically" title="Flip the frame vertically">${icon('flip-vertical')}</button>
-        <button data-transform="rotate" aria-label="Rotate the frame 90° clockwise" title="Rotate the frame 90° clockwise">${icon('rotate-clockwise')}</button>
+    <div class="anim-row">
+      <div class="anim-tools" role="toolbar" aria-label="Tools" aria-orientation="horizontal">
+        ${TOOL_GROUPS.map(group => `<div class="anim-tool-group" role="group" aria-label="${group.label}">
+          ${TOOLS.filter(tool => tool.group === group.id).map(tool => `<button data-tool="${tool.id}" aria-pressed="false" aria-label="${tool.label}" title="${tool.label}${tool.key ? ` (${tool.key})` : ''}">${icon(tool.icon)}</button>`).join('')}
+        </div>`).join('')}
+        <div class="anim-tool-group" role="group" aria-label="Transform the frame">
+          <button data-transform="flip-x" aria-label="Flip the frame horizontally" title="Flip the frame horizontally">${icon('flip-horizontal')}</button>
+          <button data-transform="flip-y" aria-label="Flip the frame vertically" title="Flip the frame vertically">${icon('flip-vertical')}</button>
+          <button data-transform="rotate" aria-label="Rotate the frame 90° clockwise" title="Rotate the frame 90° clockwise">${icon('rotate-clockwise')}</button>
+        </div>
       </div>
+      ${arrows('tools')}
     </div>
-    <div class="anim-settings">
-      <div class="anim-tool-group anim-guides" role="group" aria-label="Guides">
-        <button data-guide="grid" aria-pressed="false" aria-label="Grid" title="Show the grid">${icon('grid')}</button>
-        <span class="anim-grid-step"><input type="number" data-grid-step min="${GRID_STEP_MIN}" max="${GRID_STEP_MAX}" step="1" inputmode="numeric" aria-label="Grid size in pixels" title="Grid size in pixels"></span>
-        <button data-guide="centre" aria-pressed="false" aria-label="Centre lines" title="Show the centre lines">${icon('centre-lines')}</button>
-        <button data-guide="snap" aria-pressed="false" aria-label="Snap line, rectangle and gradient" title="Snap line, rectangle and gradient to the grid, the sides and the centre lines">${icon('magnet')}</button>
-        <button data-guide="corners" aria-pressed="false" aria-label="Snap to drawn corners" title="Snap line, rectangle and gradient to the corners of what is drawn">${icon('corner-snap')}</button>
+    <div class="anim-row">
+      <div class="anim-settings">
+        <div class="anim-tool-group anim-guides" role="group" aria-label="Guides">
+          <button data-guide="grid" aria-pressed="false" aria-label="Grid" title="Show the grid">${icon('grid')}</button>
+          <span class="anim-grid-step"><input type="number" data-grid-step min="${GRID_STEP_MIN}" max="${GRID_STEP_MAX}" step="1" inputmode="numeric" aria-label="Grid size in pixels" title="Grid size in pixels"></span>
+          <button data-guide="centre" aria-pressed="false" aria-label="Centre lines" title="Show the centre lines">${icon('centre-lines')}</button>
+          <button data-guide="snap" aria-pressed="false" aria-label="Snap the shapes and the gradient" title="Snap line, rectangle, ellipse and gradient to the grid, the sides and the centre lines">${icon('magnet')}</button>
+          <button data-guide="corners" aria-pressed="false" aria-label="Snap to drawn corners" title="Snap line, rectangle, ellipse and gradient to the corners of what is drawn">${icon('corner-snap')}</button>
+          <button data-mirror="x" aria-pressed="false" aria-label="Mirror left and right" title="Mirror: paint again on the other side of the vertical centre line">${icon('arrows-out-line-horizontal')}</button>
+          <button data-mirror="y" aria-pressed="false" aria-label="Mirror top and bottom" title="Mirror: paint again on the other side of the horizontal centre line">${icon('arrows-out-line-vertical')}</button>
+        </div>
+        <div class="anim-options" data-options></div>
       </div>
-      <div class="anim-options" data-options></div>
+      ${arrows('options')}
     </div>
     <div class="anim-stage-column">
       <div class="anim-stage" data-stage>
-        <canvas class="anim-display" tabindex="0" role="application" aria-label="Drawing canvas. B pen, E eraser, L line, R rectangle, G fill, I eyedropper, M select. Right-click erases, Alt-click takes a colour, hold Space and drag to pan."></canvas>
+        <canvas class="anim-display" tabindex="0" role="application" aria-label="Drawing canvas. B pen, E eraser, L line, R rectangle, U ellipse, G fill, I eyedropper, M select, Q lasso, W magic wand, T transform selection. Right-click erases, Alt-click takes a colour, Shift adds to a selection and Alt subtracts, hold Space and drag to pan."></canvas>
         <p class="anim-stage-empty" hidden></p>
       </div>
       <div class="anim-stage-footer">
@@ -196,10 +253,33 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   // Which frames of the edge a stroke, fill, shift or flip reaches (6.6).
   const scope = {kind: 'frame', radius: 1, fade: true};
   let tweenMode = 'dissolve';
-  // The pixel selection {x, y, w, h} and the clipboard (a surface). Both are
-  // kept across frames, edges and animations, so a selection can be copied
-  // from one frame and pasted into another.
-  let selection = null, clipboard = null;
+  // The pixel selection, a mask of the document's size (see anim-paint.js)
+  // made `selectionWidth` wide, and the clipboard (a surface with its own
+  // mask). Both are kept across frames, edges and animations, so a selection
+  // can be copied from one frame and pasted into another.
+  let selection = null, selectionWidth = 0, clipboard = null, selectionMode = 'replace';
+  // The corners of a polygon lasso being tapped in, {points, mode}, or null.
+  let polygon = null;
+  // Settings of the tools beyond the brush. Tolerance and Contiguous are kept
+  // per tool; mirror lives in the guides group and applies to every tool
+  // that paints along the pointer.
+  const settings = {
+    tolerance: {wand: 0, fill: 0, replace: 0},
+    contiguous: {wand: true, fill: true},
+    lasso: 'free',
+    shapeFill: {rectangle: 'filled', ellipse: 'outline'},
+    constrain: false, fromCentre: false,
+    replaceScope: 'drawing',
+    lockAlpha: false,
+    pixelPerfect: false,
+    // Transform selection: rotation in steps of 15°, and corners that scale
+    // width and height separately.
+    snapAngle: false, freeScale: false,
+  };
+  const mirror = {x: false, y: false};
+  let antPhase = 0, antsTimer = null, outlineCache = {mask: null, segments: []};
+  // False while the view hides the canvas (setVisible), which stops the ants.
+  let visible = true;
   // The canvas transform: frame pixel (px, py) is drawn at (px * k + x, py * k + y) CSS pixels.
   let view = {x: 0, y: 0, k: 1}, autoFit = true;
   let width = FALLBACK_SIZE.width, height = FALLBACK_SIZE.height;
@@ -214,7 +294,10 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   try { guides = normalizeGuides(JSON.parse(storage?.getItem(GUIDES_KEY) ?? 'null')); } catch {}
   // Where the snap marker is shown, in pixel-edge coordinates, or null.
   let snapMark = null;
-  const touch = {mode: 'idle', pointers: new Map(), primaryId: null, start: null, centroid: null, spread: null, blockDrawing: false};
+  // `maxPointers`, `startedAt`, `landedAt` (when the last finger came down)
+  // and `travel` (the farthest any finger moved) decide a multi-finger tap.
+  const touch = {mode: 'idle', pointers: new Map(), primaryId: null, start: null, centroid: null, spread: null, blockDrawing: false,
+    maxPointers: 0, startedAt: 0, landedAt: 0, travel: 0, before: null, hold: null};
 
   const picker = createColourPicker({parent: $('[data-colour]'), session, onChange: () => requestDraw(), onMessage: message});
 
@@ -240,11 +323,11 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   // The frames an operation reaches: the selected frame first, then the
   // others of the scope, as [{id, weight}] with each id once.
   function targets() {
-    const d = doc(), f = session.frame, edge = f && edgeById(d, f.edge);
-    if (!edge) return [];
+    const d = doc(), f = session.frame, edge = f && edgeById(d, f.edge), cels = edge && celsOf(edge);
+    if (!cels) return [];
     const list = new Map();
-    for (const {index, weight} of paintTargets(edge.frames.length, f.index, {scope: scope.kind, radius: scope.radius, fade: scope.fade})) {
-      const id = edge.frames[index];
+    for (const {index, weight} of paintTargets(edge.steps, f.index, {scope: scope.kind, radius: scope.radius, fade: scope.fade})) {
+      const id = cels[index];
       if (d.pixels.has(id)) list.set(id, Math.max(list.get(id) ?? 0, weight));
     }
     return [...list].map(([id, weight]) => ({id, weight}));
@@ -348,7 +431,9 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     return blank;
   }
   function refreshFrame() {
-    const d = doc(), s = previewEmpty() ? d && blankSurface(d) : surfaceOf(frameId());
+    // A moved float shows the frame as Apply would leave it.
+    const d = doc(), f = floatPending() ? currentFloat() : null;
+    const s = previewEmpty() ? d && blankSurface(d) : f ? surface(d.format, d.width, d.height, floatView(f).data) : surfaceOf(frameId());
     if (!d || !s || !ensureBuffers(d)) return;
     toRGBA(s, frameImage.data);
     frameContext.putImageData(frameImage, 0, 0);
@@ -365,13 +450,14 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   function refreshGhosts(list) {
     const d = doc();
     if (!list.length || !ensureBuffers(d)) return false;
-    const key = d.format + d.width + 'x' + d.height + ':' + paintVersion + ':' + list.map(g => `${g.id}/${identity(d.pixels.get(g.id))}/${g.side}/${g.distance}`).join(',');
+    const style = ghostStyle() ?? {}, scale = Math.max(0, Math.min(100, style.opacity ?? 100)) / 100, mode = style.colour === 'true' ? 'true' : 'tinted';
+    const key = d.format + d.width + 'x' + d.height + ':' + paintVersion + ':' + scale + mode + ':' + list.map(g => `${g.id}/${identity(d.pixels.get(g.id))}/${g.side}/${g.distance}`).join(',');
     if (key === ghostKey) return true;
     ghostKey = key;
     ghostImage.data.fill(0);
     // Farther ghosts first, so nearer ones lie on top.
     for (const ghost of [...list].sort((a, b) => b.distance - a.distance)) {
-      addGhost(ghostImage.data, surfaceOf(ghost.id), ONION_TINTS[ghost.side], ONION_STRENGTH[ghost.distance - 1] ?? 0.15);
+      addGhost(ghostImage.data, surfaceOf(ghost.id), ONION_TINTS[ghost.side], (ONION_STRENGTH[ghost.distance - 1] ?? 0.15) * scale, mode);
     }
     ghostContext.putImageData(ghostImage, 0, 0);
     return true;
@@ -494,10 +580,34 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       }
       if (guides.centre) { ctx.fillStyle = token('--anim-centre', 'rgb(214, 51, 132)');vertical(d.width / 2);horizontal(d.height / 2); }
     }
-    const shown = gesture?.type === 'move' ? gesture.shown : gesture?.type === 'marquee' ? gesture.rect : selection;
-    if (shown) outline(ctx, [[shown.x, shown.y, shown.x + shown.w, shown.y + shown.h]], true);
+    if (!preview && (mirror.x || mirror.y)) {
+      // The mirror axes, dashed so they differ from the centre lines.
+      ctx.save();
+      ctx.beginPath();
+      if (mirror.x) { ctx.moveTo(x + w / 2, y);ctx.lineTo(x + w / 2, y + h); }
+      if (mirror.y) { ctx.moveTo(x, y + h / 2);ctx.lineTo(x + w, y + h / 2); }
+      ctx.setLineDash?.([6, 4]);ctx.lineWidth = 1;ctx.strokeStyle = token('--anim-centre', 'rgb(214, 51, 132)');ctx.stroke();
+      ctx.restore();
+    }
+    // The selection marches; while a new one is drawn in Replace mode the old
+    // one is hidden, and a floated selection marches where the float shows it.
+    const g = gesture, drawingNew = (g?.type === 'marquee' || g?.type === 'lasso') && g.mode === 'replace', f = preview ? null : currentFloat();
+    const shown = f ? (f.selected ? (f.t === f.start ? f.mask : floatView(f).mask) : null) : g?.type === 'move' ? g.shown : drawingNew ? null : selection;
+    const shownMask = shown && shown.length === d.width * d.height ? shown : null;
+    const ants = shownMask && outlineOf(shownMask, d).length <= ANTS_MAX_SEGMENTS;
+    if (ants) marchingAnts(ctx, outlineOf(shownMask, d));
+    else if (shownMask) drawTint(ctx, shownMask, d, x, y, w, h);
+    if (f) drawHandles(ctx, f);
+    if (g?.type === 'marquee' && g.rect) outline(ctx, [[g.rect.x, g.rect.y, g.rect.x + g.rect.w, g.rect.y + g.rect.h]], true);
+    if (g?.type === 'lasso') pathOverlay(ctx, g.points, true, []);
+    if (polygon || g?.type === 'corner') {
+      const points = polygon?.points ?? [];
+      const next = g?.type === 'corner' ? g.point : hover?.fx !== undefined && tool().kind === 'lasso' ? cornerOf(hover) : null;
+      const corners = next ? [...points, next] : points;
+      pathOverlay(ctx, corners, false, corners);
+    }
     const marked = snapMark && snapActive();
-    if (hover && !sizing && !gesture?.type?.match?.(/pan|marquee|move/) && editable() && !(marked && tool().id === 'rectangle')) {
+    if (hover && !sizing && !gesture?.type?.match?.(/pan|marquee|move/) && editable() && !(marked && tool().box) && !['lasso', 'transform'].includes(tool().kind)) {
       const t = tool();
       const cells = t.kind === 'stroke' || (t.kind === 'drag' && t.id === 'line') ? footprint(brushSize(), shapeOf(t)) : footprint(1);
       outline(ctx, footprintEdges(cells, hover.x, hover.y), false);
@@ -512,6 +622,75 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       ctx.lineWidth = 3.5;ctx.strokeStyle = '#121210';ctx.stroke();
       ctx.lineWidth = 1.5;ctx.strokeStyle = '#f4f2e8';ctx.stroke();
     }
+    if (ants) marchAnts();
+  }
+  // The outline of a selection mask, kept for the mask it was made from:
+  // masks are replaced, never changed in place.
+  function outlineOf(mask, d) {
+    if (outlineCache.mask !== mask) outlineCache = {mask, segments: maskOutline(mask, d.width, d.height)};
+    return outlineCache.segments;
+  }
+  // A selection too ragged for ants (a wand over noise or dither) is shown
+  // as a blue tint over its pixels, which costs one image per paint.
+  const tintCanvas = document.createElement('canvas');
+  let tintFor = null;
+  function drawTint(ctx, mask, d, x, y, w, h) {
+    if (tintFor !== mask) {
+      tintCanvas.width = d.width;tintCanvas.height = d.height;
+      const tintContext = tintCanvas.getContext?.('2d');
+      if (!tintContext) return;
+      const image = tintContext.createImageData(d.width, d.height);
+      for (let index = 0; index < mask.length; index++) if (mask[index]) image.data.set([64, 156, 255, 120], index * 4);
+      tintContext.putImageData(image, 0, 0);
+      tintFor = mask;
+    }
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(tintCanvas, x, y, w, h);
+  }
+  // Pixel edges as a white line under black dashes that move along it.
+  function marchingAnts(ctx, segments) {
+    const {x, y, k} = view;
+    ctx.save();
+    ctx.beginPath();
+    for (const [x0, y0, x1, y1] of segments) { ctx.moveTo(x + x0 * k, y + y0 * k);ctx.lineTo(x + x1 * k, y + y1 * k); }
+    ctx.lineWidth = 1;ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';ctx.stroke();
+    ctx.setLineDash?.([4, 4]);ctx.lineDashOffset = -antPhase;ctx.strokeStyle = 'rgba(0, 0, 0, 0.9)';ctx.stroke();
+    ctx.restore();
+  }
+  // Moves the ants on while a selection shows. A hidden page skips the
+  // paint; a hidden canvas stops them until its next paint.
+  function marchAnts() {
+    if (antsTimer || destroyed || !visible) return;
+    antsTimer = setTimeout(() => {
+      antsTimer = null;
+      if (destroyed || !selection || !visible) return;
+      if (globalThis.document?.hidden) { marchAnts();return; }
+      antPhase = (antPhase + 2) % 8;
+      paint();
+    }, ANTS_MS);
+  }
+  // A lasso or polygon in progress, in canvas units: the path, closed back to
+  // its start with a dashed line while it is open, and a marker on each of
+  // `corners` (the first one larger, as it closes the polygon).
+  function pathOverlay(ctx, points, closing, corners) {
+    if (!points.length) return;
+    const {x, y, k} = view, at = point => [x + point.x * k, y + point.y * k];
+    ctx.save();
+    ctx.beginPath();
+    points.forEach((point, index) => (index ? ctx.lineTo : ctx.moveTo).call(ctx, ...at(point)));
+    ctx.lineWidth = 3;ctx.strokeStyle = 'rgba(0, 0, 0, 0.6)';ctx.stroke();
+    ctx.lineWidth = 1;ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';ctx.stroke();
+    if (closing && points.length > 2) {
+      ctx.beginPath();ctx.moveTo(...at(points.at(-1)));ctx.lineTo(...at(points[0]));
+      ctx.setLineDash?.([3, 3]);ctx.stroke();ctx.setLineDash?.([]);
+    }
+    corners.forEach((point, index) => {
+      const [cx, cy] = at(point), r = index ? 3 : 5;
+      ctx.beginPath();ctx.rect(cx - r, cy - r, 2 * r, 2 * r);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';ctx.fill();
+      ctx.lineWidth = 1;ctx.strokeStyle = 'rgba(0, 0, 0, 0.9)';ctx.stroke();
+    });
+    ctx.restore();
   }
   // Draws rectangles or edge segments (in frame pixels) as a dark and a light
   // line, visible on any colour.
@@ -551,7 +730,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
 
   // Toolbar, options and the empty state ----------------------------------------------
 
-  let renderedOptions = '';
+  let renderedOptions = '', renderedTool = null;
   function renderChrome() {
     const d = doc(), id = frameId(), canEdit = editable();
     // The preview hides the tools and the colour panel; the stage takes their room.
@@ -564,12 +743,14 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     const rotateButton = $('[data-transform="rotate"]');
     rotateButton.title = d && !canRotate(d) ? 'Rotate needs a square canvas' : 'Rotate the frame 90° clockwise';
     for (const button of parent.querySelectorAll('[data-guide]')) button.setAttribute('aria-pressed', String(guides[button.dataset.guide]));
+    for (const button of parent.querySelectorAll('[data-mirror]')) button.setAttribute('aria-pressed', String(mirror[button.dataset.mirror]));
     // The grid size only matters while the grid is shown or snapped to.
     $('.anim-grid-step').hidden = !(guides.grid || guides.snap);
     for (const input of parent.querySelectorAll('[data-grid-step]')) if (document.activeElement !== input) input.value = String(guides.gridW);
     for (const button of parent.querySelectorAll('.anim-zoom button')) button.disabled = !d;
-    $('[data-undo]').disabled = !session.canUndo;
-    $('[data-redo]').disabled = !session.canRedo;
+    // Undo also cancels a pending transform, and nothing is redone past one.
+    $('[data-undo]').disabled = !session.canUndo && !floatPending();
+    $('[data-redo]').disabled = !session.canRedo || floatPending();
     let empty = '';
     if (!d) empty = '';
     else if (!d.edges.length) empty = 'Add states and an edge in the graph, then draw its frames here.';
@@ -582,8 +763,12 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   // changes, so a dragged slider keeps its pointer.
   function renderOptions() {
     const t = tool(), d = doc(), type = typeOf(t);
-    const options = preview || !d ? [] : type?.density ? [...t.options, 'density'] : t.options;
-    const key = [t.id, options.join(), Boolean(selection), Boolean(clipboard), editable(), d?.format, scope.kind, Boolean(preview), session.frame?.count].join(':');
+    // A filled shape ignores the brush size, and a Field has no transparency to lock.
+    const shown = option => !(option === 'size' && t.box && settings.shapeFill[t.id] !== 'outline') && !(option === 'lock' && d?.format === 'field');
+    const options = (preview || !d ? [] : type?.density ? [...t.options, 'density'] : t.options).filter(shown);
+    const f = options.includes('transform') ? currentFloat() : null;
+    const key = [t.id, options.join(), Boolean(selection), Boolean(clipboard), editable(), d?.format, scope.kind, Boolean(preview), session.frame?.count,
+      settings.lasso, polygon ? polygon.points.length >= 3 : 'none', Boolean(f)].join(':');
     const host = $('[data-options]');
     if (key !== renderedOptions) {
       renderedOptions = key;
@@ -591,19 +776,54 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       // can be set up before an edge is selected. What acts on a frame is off.
       const disabled = editable() ? '' : 'disabled';
       const parts = [];
+      if (options.includes('lasso')) {
+        parts.push(`<span class="anim-option anim-choices" role="group" aria-label="Lasso shape"><button data-lasso="free" title="Draw around the pixels to select">Freehand</button><button data-lasso="polygon" title="Tap the corners of a polygon">Polygon</button></span>`);
+        if (polygon) parts.push(`<span class="anim-option anim-actions"><button data-polygon="done" title="Close the polygon and select inside it (Enter)" ${polygon.points.length >= 3 ? '' : 'disabled'}>Done</button><button data-polygon="cancel" title="Drop the polygon (Escape)">Cancel</button></span>`);
+      }
+      // The selection mode comes first: without Shift and Alt it is changed for many gestures.
+      if (options.includes('selection')) {
+        const modifier = name => isMac ? {Shift: '⇧', Alt: '⌥'}[name] : name;
+        parts.push(`<span class="anim-option anim-choices" role="group" aria-label="Selection mode"><button data-selection-mode="replace" title="A new selection replaces the old one">Replace</button><button data-selection-mode="add" title="Add to the selection (hold ${modifier('Shift')})">Add</button><button data-selection-mode="subtract" title="Subtract from the selection (hold ${modifier('Alt')})">Subtract</button></span>`);
+      }
+      if (options.includes('fill-style')) parts.push(`<span class="anim-option anim-choices" role="group" aria-label="${t.label} style"><button data-shape-fill="filled" title="Filled ${t.label.toLowerCase()}">Filled</button><button data-shape-fill="outline" title="An outline inside the box, as wide as the brush size">Outline</button></span>`);
       if (options.includes('type')) parts.push(`<label class="anim-option" title="Brush type: the shape of the tip and how it paints"><select data-brush-type aria-label="Brush type">${BRUSH_TYPES.filter(item => !(item.pen && t.erase)).map(item => `<option value="${item.id}" data-preview="${typePreview(item.id)}">${item.label}</option>`).join('')}</select><span class="anim-brush-preview" data-brush-preview aria-hidden="true"></span></label>`);
       if (options.includes('size')) parts.push(`<label class="anim-option" title="Brush size, ${MIN_BRUSH} to ${MAX_BRUSH} pixels ([ and ])"><span class="anim-option-name" data-symbol="⌀">Size</span><input type="range" data-size min="0" max="${SIZE_SLIDER_MAX}" step="1"><output data-size-value></output></label>`);
       if (options.includes('shape')) parts.push(`<span class="anim-option anim-segmented" role="group" aria-label="Brush shape"><button class="anim-icon-button" data-shape="square" aria-label="Square brush" title="Square brush">${icon('shape-square')}</button><button class="anim-icon-button" data-shape="round" aria-label="Round brush" title="Round brush">${icon('shape-round')}</button></span>`);
       if (options.includes('opacity')) parts.push(`<label class="anim-option" title="Brush opacity, multiplies the colour's alpha"><span class="anim-option-name" data-symbol="◐">Opacity</span><input type="range" data-opacity min="1" max="100" step="1"><output data-opacity-value></output></label>`);
       if (options.includes('density')) parts.push(`<label class="anim-option" title="How dense the pattern of the brush type is"><span class="anim-option-name" data-symbol="▦">Density</span><input type="range" data-density min="1" max="100" step="1"><output data-density-value></output></label>`);
+      // The slider is short for 256 values, so a field with − and + (added by the view) sits beside it.
+      if (options.includes('tolerance')) parts.push(`<label class="anim-option" title="Tolerance, 0 to 255: how far a colour may lie from the one tapped, by its largest channel difference, alpha included"><span class="anim-option-name" data-symbol="≈">Tolerance</span><input type="range" data-tolerance min="0" max="255" step="1" aria-label="Tolerance"><input type="number" data-tolerance-number min="0" max="255" step="1" inputmode="numeric" aria-label="Tolerance value"></label>`);
+      if (options.includes('contiguous')) parts.push(`<span class="anim-option anim-choices" role="group" aria-label="Which pixels"><button data-contiguous="true" title="Only the pixels joined to the one tapped">Contiguous</button><button data-contiguous="false" title="Every matching pixel of the frame">All matching</button></span>`);
+      if (options.includes('replace-scope')) parts.push(`<span class="anim-option anim-choices" role="group" aria-label="Replace in"><button data-replace-scope="drawing" title="Replace in this drawing">This drawing</button><button data-replace-scope="edge" title="Replace in every drawing of this edge">This edge</button><button data-replace-scope="all" title="Replace in every drawing of the animation">All drawings</button></span>`);
+      if (options.includes('box')) parts.push(`<span class="anim-option anim-choices" role="group" aria-label="Shape box"><button data-box="constrain" title="Constrain: a square box, so a square or a circle">Constrain</button><button data-box="fromCentre" title="From centre: the first point is the middle of the shape">From centre</button></span>`);
+      if (options.includes('pixel-perfect')) parts.push(`<span class="anim-option"><button data-pixel-perfect title="Pixel-perfect: a one-pixel pen leaves out the corner pixel of each step, so its lines stay one pixel thin">Pixel-perfect</button></span>`);
+      if (options.includes('lock')) parts.push(`<span class="anim-option"><button class="anim-icon-button anim-icon-toggle" data-lock-alpha aria-label="Lock transparency" title="Lock transparency: paint only over drawn pixels and keep their alpha; erasing does nothing while it is on">${icon('lock-simple-open')}${icon('lock-simple')}</button></span>`);
+      if (options.includes('selection')) parts.push(`<span class="anim-option anim-actions"><button data-select="all" title="Select the whole frame">All</button><button data-select="none" title="Select nothing (Escape)" ${selection ? '' : 'disabled'}>None</button><button data-select="invert" title="Select what is not selected">Invert</button></span>`);
       if (options.includes('clipboard')) {
         parts.push(`<span class="anim-option anim-actions">
           <button data-copy title="Copy the selection (${shortcut('C')})" ${selection && editable() ? '' : 'disabled'}>Copy</button>
           <button data-cut title="Cut the selection (${shortcut('X')})" ${selection && editable() ? '' : 'disabled'}>Cut</button>
           <button data-paste title="Paste into this frame (${shortcut('V')})" ${clipboard && editable() ? '' : 'disabled'}>Paste</button>
           <button data-clear title="Clear the selected pixels (Delete)" ${selection && editable() ? '' : 'disabled'}>Clear</button>
-          <button data-deselect title="Select nothing (Escape)" ${selection ? '' : 'disabled'}>Deselect</button>
         </span>`);
+      }
+      if (options.includes('transform')) {
+        // Apply and Cancel come first, then the angle, flips and turn, then
+        // the scale fields, so the actions show without swiping a row that
+        // scrolls on a touch screen. They are enabled below, so typing a
+        // value does not rebuild the bar under the field.
+        const off = f ? '' : 'disabled';
+        parts.push(`<span class="anim-option anim-actions"><button data-float="apply" title="Apply the transform as one undo step (Enter)">Apply</button><button data-float="cancel" title="Put the selection back (Escape)">Cancel</button></span>`);
+        parts.push(`<label class="anim-option" title="Angle in degrees, clockwise"><span class="anim-option-name" data-symbol="∠">Angle</span><input type="number" data-float-angle step="1" inputmode="decimal" aria-label="Angle in degrees" ${off}></label>`);
+        parts.push(`<span class="anim-option anim-segmented" role="group" aria-label="Flip and turn the selection">
+          <button class="anim-icon-button" data-float="flip-x" aria-label="Flip the selection horizontally" title="Flip the selection horizontally" ${off}>${icon('flip-horizontal')}</button>
+          <button class="anim-icon-button" data-float="flip-y" aria-label="Flip the selection vertically" title="Flip the selection vertically" ${off}>${icon('flip-vertical')}</button>
+          <button class="anim-icon-button" data-float="turn" aria-label="Rotate the selection 90° clockwise" title="Rotate the selection 90° clockwise" ${off}>${icon('rotate-clockwise')}</button>
+        </span>`);
+        for (const [axis, name, symbol] of [['x', 'Width', '↔'], ['y', 'Height', '↕']]) {
+          parts.push(`<label class="anim-option" title="${name} as a percentage of the original"><span class="anim-option-name" data-symbol="${symbol}">${name}</span><input type="number" data-float-scale="${axis}" step="1" inputmode="decimal" aria-label="${name} in percent" ${off}>%</label>`);
+        }
+        parts.push(`<span class="anim-option anim-choices" role="group" aria-label="Transform options"><button data-float-option="snapAngle" title="Turn in steps of 15°">Snap 15°</button><button data-float-option="freeScale" title="Free scale: the corners scale width and height separately">Free scale</button></span>`);
       }
       if (options.includes('tween')) {
         parts.push(`<label class="anim-option" title="Dissolve flips whole pixels from one drawing to the other; blend mixes every channel">Tween<select data-tween-mode ${disabled}>${TWEEN_MODES.map(mode => `<option value="${mode}">${mode}</option>`).join('')}</select></label>
@@ -613,9 +833,30 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       if (t.kind === 'shift' && !preview && d) parts.push('<span class="anim-option-hint">Drag to move the whole frame.</span>');
       if (t.kind === 'pick' && !preview && d) parts.push('<span class="anim-option-hint">Click to take a colour. Alt-click does the same with any paint tool.</span>');
       if (t.kind === 'action' && t.id === 'tween' && !preview && d) parts.push('<span class="anim-option-hint">Between this frame and the next drawn one.</span>');
+      if (t.kind === 'lasso' && settings.lasso === 'polygon' && !preview && d) parts.push('<span class="anim-option-hint">Tap the corners; tap the first one or Done to close.</span>');
+      if (t.kind === 'transform' && editable()) {
+        parts.push(`<span class="anim-option-hint">${f ? 'Drag inside to move; the corners and sides scale, the round handle turns, the crosshair moves the pivot. On a small box, hold the crosshair still for a moment, then drag.' : 'Select pixels or draw something to transform them.'}</span>`);
+      }
       host.innerHTML = parts.join('');
+      // Another tool's options start at the start of the row.
+      if (t.id !== renderedTool) { renderedTool = t.id;host.parentElement.scrollLeft = 0; }
     }
+    const pressed = (selector, on) => { for (const button of host.querySelectorAll(selector)) button.setAttribute('aria-pressed', String(on(button.dataset))); };
+    pressed('[data-lasso]', data => data.lasso === settings.lasso);
+    pressed('[data-shape-fill]', data => data.shapeFill === settings.shapeFill[t.id]);
+    pressed('[data-contiguous]', data => (data.contiguous === 'true') === settings.contiguous[t.id]);
+    pressed('[data-replace-scope]', data => data.replaceScope === settings.replaceScope);
+    pressed('[data-box]', data => settings[data.box]);
+    pressed('[data-pixel-perfect]', () => settings.pixelPerfect);
+    pressed('[data-lock-alpha]', () => settings.lockAlpha);
+    pressed('[data-selection-mode]', data => data.selectionMode === selectionMode);
+    pressed('[data-float-option]', data => settings[data.floatOption]);
+    for (const button of host.querySelectorAll('[data-float="apply"], [data-float="cancel"]')) button.disabled = !(f && floatPending());
     const active = document.activeElement;
+    // The fields follow the handles, except the one being typed in.
+    const angle = host.querySelector('[data-float-angle]');
+    if (angle && angle !== active) angle.value = f ? String(f.t.rotation) : '';
+    for (const input of host.querySelectorAll('[data-float-scale]')) if (input !== active) input.value = f ? String(Math.round(f.t['scale_' + input.dataset.floatScale] * 10000) / 100) : '';
     // The thumb is moved only when it does not already stand for the size:
     // many positions give the same size, and a dragged thumb must stay under
     // the finger.
@@ -637,13 +878,39 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     if (density && density !== active) density.value = String(brush.density);
     const densityValue = host.querySelector('[data-density-value]');
     if (densityValue) densityValue.textContent = brush.density + '%';
+    for (const input of host.querySelectorAll('[data-tolerance], [data-tolerance-number]')) if (input !== active) input.value = String(settings.tolerance[t.id] ?? 0);
     const tweenSelect = host.querySelector('[data-tween-mode]');
     if (tweenSelect) tweenSelect.value = tweenMode;
   }
+  // On a touch screen the rows of tools and options scroll sideways without a
+  // scrollbar (anim-view.css), so an arrow shows over each end that has more,
+  // following the scroll and the sizes, and a tap on it scrolls the row by
+  // most of its width.
+  const rows = [...parent.querySelectorAll('.anim-row')];
+  function updateRows() {
+    for (const row of rows) {
+      const scroller = row.firstElementChild, end = scroller.scrollWidth - scroller.clientWidth, [before, after] = row.querySelectorAll('[data-more]');
+      before.hidden = !(scroller.scrollLeft > 1);
+      after.hidden = !(scroller.scrollLeft < end - 1);
+    }
+  }
+  function scrollRow(scroller, direction) {
+    const by = direction * Math.max(ROW_SCROLL_MIN, scroller.clientWidth - 2 * ROW_ARROW_WIDTH);
+    if (scroller.scrollBy) scroller.scrollBy({left: by, behavior: 'smooth'});
+    else { scroller.scrollLeft += by;updateRows(); }
+  }
+  for (const row of rows) row.firstElementChild.addEventListener('scroll', updateRows, {passive: true});
+  const rowObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(updateRows) : null;
+  for (const row of rows) for (const element of [row.firstElementChild, ...row.firstElementChild.children]) rowObserver?.observe(element);
+
   function setTool(id) {
     const next = toolById(id);
     if (next.id === toolId) return;
     cancelGesture();
+    // Leaving the transform tool applies what it moved.
+    if (tool().kind === 'transform') { settleFloat();float = null; }
+    if (next.kind !== 'lasso') polygon = null;
+    display.style.cursor = '';
     if (next.kind === 'pick' && tool().kind !== 'pick') previousTool = toolId;
     toolId = next.id;
     requestDraw();renderChrome();
@@ -699,6 +966,307 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     brush.size = clamp(Math.round(Number(value)) || brush.size, MIN_BRUSH, MAX_BRUSH);
     renderOptions();requestDraw();
   }
+  // Takes any part of `settings`; tolerance, contiguous and shapeFill by tool id.
+  function setToolOptions(next = {}) {
+    for (const id of Object.keys(settings.tolerance)) if (next.tolerance?.[id] !== undefined) settings.tolerance[id] = clamp(Math.round(Number(next.tolerance[id])) || 0, 0, 255);
+    for (const id of Object.keys(settings.contiguous)) if (next.contiguous?.[id] !== undefined) settings.contiguous[id] = Boolean(next.contiguous[id]);
+    for (const id of Object.keys(settings.shapeFill)) if (['filled', 'outline'].includes(next.shapeFill?.[id])) settings.shapeFill[id] = next.shapeFill[id];
+    if (['free', 'polygon'].includes(next.lasso) && next.lasso !== settings.lasso) { settings.lasso = next.lasso;polygon = null; }
+    if (REPLACE_SCOPES.includes(next.replaceScope)) settings.replaceScope = next.replaceScope;
+    for (const name of ['constrain', 'fromCentre', 'lockAlpha', 'pixelPerfect', 'snapAngle', 'freeScale']) if (next[name] !== undefined) settings[name] = Boolean(next[name]);
+    renderOptions();requestDraw();
+  }
+  function setMirror(next = {}) {
+    for (const axis of ['x', 'y']) if (next[axis] !== undefined) mirror[axis] = Boolean(next[axis]);
+    renderChrome();requestDraw();
+  }
+
+  // Selection ---------------------------------------------------------------------------
+
+  // The selection when it fits the document, for the operations that take a mask.
+  const currentMask = () => selection && doc() && selection.length === doc().width * doc().height ? selection : null;
+  function setMask(mask) {
+    selection = mask && mask.some(Boolean) ? mask : null;
+    if (selection) selectionWidth = doc().width;
+    renderOptions();requestDraw();
+  }
+  // Combines a new selection with the current one by `mode`.
+  function applySelection(next, mode = selectionMode) {
+    setMask(combineMasks(currentMask(), next, mode));
+  }
+  // The selection mode of a press: Alt subtracts and Shift adds on a
+  // desktop; otherwise the mode buttons decide.
+  const modeOf = event => event.altKey ? 'subtract' : event.shiftKey ? 'add' : selectionMode;
+  function setSelectionMode(mode) {
+    if (SELECTION_MODES.includes(mode)) selectionMode = mode;
+    renderOptions();
+  }
+  function selectAll() {
+    const d = doc();
+    if (!d) return false;
+    settleFloat();
+    setMask(createMask(d.width, d.height, true));
+    return true;
+  }
+  function invertSelection() {
+    settleFloat();
+    const d = doc(), mask = currentMask();
+    if (!d) return false;
+    setMask(mask ? invertMask(mask) : createMask(d.width, d.height, true));
+    return true;
+  }
+  // A polygon lasso corner sits on a pixel corner, inside the frame, so a
+  // tapped polygon selects whole pixels the way it is drawn.
+  function cornerOf(p) {
+    const d = doc();
+    return {x: clamp(Math.round(p.fx), 0, d.width), y: clamp(Math.round(p.fy), 0, d.height)};
+  }
+  // One tapped corner of the polygon lasso; a tap on the first corner closes it.
+  function addCorner(point, mode, pointerType) {
+    const reach = (pointerType === 'touch' ? CLOSE_REACH.coarse : CLOSE_REACH.fine) / view.k;
+    const result = addPolygonPoint(polygon?.points ?? [], point, reach);
+    if (result.closed) return closePolygon();
+    polygon = {points: result.points, mode: polygon?.mode ?? mode};
+    renderOptions();requestDraw();
+    return true;
+  }
+  function closePolygon() {
+    const d = doc();
+    if (!d || !polygon || polygon.points.length < 3) return false;
+    const {points, mode} = polygon;
+    polygon = null;
+    applySelection(lassoMask(d.width, d.height, points), mode);
+    return true;
+  }
+  function cancelPolygon() {
+    if (!polygon) return false;
+    polygon = null;
+    renderOptions();requestDraw();
+    return true;
+  }
+  // The selection kept at the same pixel positions when the document is
+  // resized: cropped or padded at the right and bottom.
+  function refitSelection(width, height) {
+    const oldHeight = selection.length / selectionWidth, next = createMask(width, height);
+    for (let y = 0; y < Math.min(height, oldHeight); y++) {
+      for (let x = 0; x < Math.min(width, selectionWidth); x++) next[y * width + x] = selection[y * selectionWidth + x];
+    }
+    selection = next.some(Boolean) ? next : null;
+    selectionWidth = width;
+  }
+
+  // Transform selection -------------------------------------------------------------------
+
+  // The selected pixels, or without a selection the bounds of everything
+  // drawn, float as a frame-sized drawing under a transform of
+  // anim-handles.js (7.1). The stage shows the frame cleared under the mask
+  // with the float composited through the runtime's quantised mapping, so it
+  // shows exactly what Apply records; nothing is written before Apply. A
+  // float nobody has changed is only a cache, rebuilt when the frame or the
+  // selection changes.
+  let float = null, floatMiss = null, holdTimer = null;
+  // Undo and redo of an Apply take a floated selection with the pixels: the
+  // selection before and after each Apply, {before, after}, by the history
+  // entry the Apply recorded (the `entry` of session events), however many
+  // edits came after it. `lastEntry` is the entry of the newest edit event.
+  const selectionSteps = new WeakMap();
+  let lastEntry = null;
+  const floatKey = () => [frameId(), identity(doc().pixels.get(frameId())), paintVersion, selection ? identity(selection) : 0].join(':');
+  // True once the transform was changed, so the float holds work to apply or cancel.
+  const floatPending = () => Boolean(float) && float.t !== float.start;
+  const sameTransform = (a, b) => a.x === b.x && a.y === b.y && a.rotation === b.rotation && a.scale_x === b.scale_x && a.scale_y === b.scale_y &&
+    a.pivot[0] === b.pivot[0] && a.pivot[1] === b.pivot[1];
+  const isIdentity = inverse => Boolean(inverse) && inverse.every((value, index) => value === [1, 0, 0, 1, 0, 0][index]);
+  // Rotation between −180° and 180°, so the angle field stays readable after turns and flips.
+  function wrapRotation(t) {
+    let rotation = t.rotation % 360;
+    if (rotation > 180) rotation -= 360;
+    else if (rotation <= -180) rotation += 360;
+    return {...t, rotation: Math.round(rotation * 10) / 10 || 0};
+  }
+  // The float of the frame on show while the transform tool is active, made
+  // when needed, or null when there is nothing to transform.
+  function currentFloat() {
+    if (tool().kind !== 'transform' || !editable()) return null;
+    const key = floatKey();
+    if (float && !floatPending() && float.key !== key) float = null;
+    if (!float && floatMiss !== key) { float = makeFloat(key);floatMiss = float ? null : key; }
+    return float?.id === frameId() ? float : null;
+  }
+  function makeFloat(key) {
+    const d = doc(), id = frameId(), data = d.pixels.get(id), selected = currentMask();
+    const mask = selected ?? drawnMask(surface(d.format, d.width, d.height, data)), box = mask && maskBounds(mask, d.width);
+    if (!box) return null;
+    const source = surface(d.format, d.width, d.height, data.slice());
+    clearMasked(source, invertMask(mask));
+    const t = startTransform(box);
+    return {id, edge: session.frame.edge, data, key, mask, box, source, selected: Boolean(selected), t, start: t, view: null};
+  }
+  // The bounds of everything drawn (alpha above 0, or a value above 0 in a Field) as a mask, or null.
+  function drawnMask(s) {
+    const n = CHANNELS[s.format], drawn = createMask(s.width, s.height);
+    for (let index = 0; index < drawn.length; index++) if (s.data[index * n + n - 1]) drawn[index] = 1;
+    const bounds = maskBounds(drawn, s.width);
+    return bounds && rectMask(s.width, s.height, bounds);
+  }
+  // Draws the float into the frame surface `s` as Apply records it: the
+  // source cleared under its mask, then the float composited (S8) through
+  // `inverse`, the quantised inverse of its transform.
+  function composeFloat(f, s, inverse) {
+    clearMasked(s, f.mask);
+    transformSurface(s, f.source, inverse);
+  }
+  // The frame and the selection as the float shows them, kept for the transform they were made for.
+  function floatView(f) {
+    const d = doc(), key = paintVersion + JSON.stringify(f.t);
+    if (f.view?.key !== key) {
+      const data = f.view?.data ?? new Uint8Array(f.data.length), inverse = quantizedInverse(transformMatrix(f.t));
+      data.set(f.data);
+      composeFloat(f, surface(d.format, d.width, d.height, data), inverse);
+      f.view = {key, data, mask: f.selected ? transformMask(f.mask, d.width, d.height, inverse, d.width, d.height) : null};
+    }
+    return f.view;
+  }
+  // Records a pending transform as one undo step; a selection follows the
+  // pixels. A transform that maps every pixel onto itself records nothing.
+  function applyFloat() {
+    const f = float, d = doc();
+    if (!f) return false;
+    if (gesture?.type === 'handle') commitGesture();
+    float = null;
+    const inverse = quantizedInverse(transformMatrix(f.t));
+    if (f.t === f.start || isIdentity(inverse) || d?.pixels.get(f.id) !== f.data) { requestDraw();renderChrome();return false; }
+    let result;
+    try {
+      lastEntry = null;
+      result = session.edit(edited => composeFloat(f, surface(edited.format, edited.width, edited.height, edited.pixels.get(f.id)), inverse), {frames: [f.id], edge: f.edge});
+      if (result !== undefined) paintVersion++;
+      message('');
+    } catch (error) {
+      // The frame is unchanged, so the transform stays pending.
+      float = f;
+      message(error.message || String(error));
+      return false;
+    }
+    if (f.selected && result !== undefined) {
+      setMask(transformMask(f.mask, d.width, d.height, inverse, d.width, d.height));
+      if (lastEntry) selectionSteps.set(lastEntry, {before: f.mask, after: selection});
+    }
+    requestDraw();renderOptions();
+    return result !== undefined;
+  }
+  // Puts a pending transform back to where the float started.
+  function cancelFloat() {
+    if (!floatPending()) return false;
+    if (gesture?.type === 'handle') cancelGesture();
+    float.t = float.start;
+    requestDraw();renderChrome();
+    return true;
+  }
+  // Before something else changes the frame or the selection, a pending
+  // transform is applied. The view calls this (`settle`) before every edit
+  // and save, so an edit made elsewhere sees the frame as the stage shows it
+  // and lands after the Apply in the history. applyFloat drops the float
+  // before it records, so the edit it makes settles nothing.
+  function settleFloat() {
+    if (floatPending()) applyFloat();
+  }
+  function updateFloat(f, next) {
+    if (!sameTransform(next, f.t)) f.t = sameTransform(next, f.start) ? f.start : next;
+    // The history buttons follow too: undo cancels a pending transform.
+    requestDraw();renderChrome();
+    return true;
+  }
+  // Sets parts of the transform as the fields do: rotation in degrees (to
+  // 0.1°), scale_x and scale_y as factors (to 0.01, keeping their sign), and
+  // x and y in whole pixels.
+  function setFloatTransform(patch = {}) {
+    const f = currentFloat();
+    if (!f) return false;
+    const next = {...f.t};
+    if (Number.isFinite(patch.rotation)) next.rotation = Math.round(patch.rotation * 10) / 10 || 0;
+    for (const axis of ['scale_x', 'scale_y']) {
+      const value = patch[axis];
+      if (Number.isFinite(value) && value !== 0) next[axis] = Math.sign(value) * clamp(Math.round(Math.abs(value) * 100) / 100, MIN_SCALE, MAX_SCALE);
+    }
+    for (const axis of ['x', 'y']) if (Number.isFinite(patch[axis])) next[axis] = Math.round(patch[axis]);
+    return updateFloat(f, next);
+  }
+  function flipFloat(axis) {
+    const f = currentFloat();
+    return Boolean(f) && updateFloat(f, wrapRotation(flipTransform(f.t, axis)));
+  }
+  function turnFloat() {
+    const f = currentFloat();
+    return Boolean(f) && updateFloat(f, wrapRotation(turnTransform(f.t, 1)));
+  }
+  // On a box too small on screen for a press to grab the crosshair, a press
+  // held still on it grabs the pivot (7.1): true for a press at `point` that
+  // lands on the crosshair and on no handle.
+  function holdsPivot(f, point, pointerType) {
+    const reach = {zoom: view.k, radius: hitRadius(pointerType)}, handle = hitHandle(f.t, f.box, point, reach);
+    return (handle === 'move' || handle === null) && onPivot(f.t, point, reach);
+  }
+  // A mouse or Pencil press, which began moving the box at once, turns into
+  // a pivot drag when it is still held there after PIVOT_HOLD_MS.
+  function holdPivot(g) {
+    clearTimeout(holdTimer);
+    holdTimer = setTimeout(() => {
+      holdTimer = null;
+      if (gesture !== g || !g.hold) return;
+      g.hold = false;
+      g.float.t = g.before;
+      g.drag = beginDrag(g.before, g.float.box, 'pivot', g.point);
+      requestDraw();renderOptions();
+    }, PIVOT_HOLD_MS);
+  }
+  // The end of a handle drag: a drag that changed nothing leaves the float as it was.
+  function endHandleDrag(g) {
+    const f = g.float, t = wrapRotation(f.t);
+    f.t = sameTransform(t, g.before) ? g.before : sameTransform(t, f.start) ? f.start : t;
+  }
+  // The box, the handles and the pivot over the float, in screen pixels of a
+  // fixed size: squares on the corners and sides, a circle on its stalk above
+  // the top side, and a ring with a cross on the pivot.
+  function drawHandles(ctx, f) {
+    const {x, y, k} = view, at = handlePositions(f.t, f.box, k), screen = point => [x + point.x * k, y + point.y * k];
+    const coarse = Boolean(globalThis.matchMedia?.('(pointer: coarse)').matches), half = coarse ? 7 : 4;
+    let ring = coarse ? 10 : 7;
+    const marker = () => { ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';ctx.fill();ctx.lineWidth = 1;ctx.strokeStyle = 'rgba(0, 0, 0, 0.9)';ctx.stroke(); };
+    ctx.save();
+    ctx.beginPath();
+    ['nw', 'ne', 'se', 'sw'].forEach((name, index) => (index ? ctx.lineTo : ctx.moveTo).call(ctx, ...screen(at[name])));
+    ctx.closePath();
+    ctx.moveTo(...screen(at.rotateFrom));ctx.lineTo(...screen(at.rotate));
+    ctx.lineWidth = 3;ctx.strokeStyle = 'rgba(0, 0, 0, 0.6)';ctx.stroke();
+    ctx.lineWidth = 1;ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';ctx.stroke();
+    for (const name of Object.keys(HANDLES)) {
+      const [hx, hy] = screen(at[name]);
+      ctx.beginPath();ctx.rect(hx - half, hy - half, 2 * half, 2 * half);marker();
+    }
+    const [rx, ry] = screen(at.rotate);
+    ctx.beginPath();ctx.arc(rx, ry, half + 1, 0, Math.PI * 2);marker();
+    // A grabbed crosshair grows, so it shows around a fingertip.
+    const [px, py] = screen(at.pivot), grabbed = gesture?.type === 'handle' && gesture.drag?.handle === 'pivot';
+    if (grabbed) ring = Math.round(ring * 1.8);
+    ctx.beginPath();
+    ctx.arc(px, py, ring, 0, Math.PI * 2);
+    ctx.moveTo(px - ring - 4, py);ctx.lineTo(px + ring + 4, py);ctx.moveTo(px, py - ring - 4);ctx.lineTo(px, py + ring + 4);
+    ctx.lineWidth = 3;ctx.strokeStyle = 'rgba(0, 0, 0, 0.6)';ctx.stroke();
+    ctx.lineWidth = 1;ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';ctx.stroke();
+    ctx.restore();
+  }
+  // The mouse cursor over a handle. A scale handle's resize arrows follow its
+  // direction from the centre, so they stay right on a turned box.
+  const RESIZE_CURSORS = ['ew-resize', 'nwse-resize', 'ns-resize', 'nesw-resize'];
+  function handleCursor(p, pointerType) {
+    const f = currentFloat(), handle = f && hitHandle(f.t, f.box, {x: p.fx, y: p.fy}, {zoom: view.k, radius: hitRadius(pointerType)});
+    if (!handle) return '';
+    if (handle === 'move' || handle === 'pivot') return 'move';
+    if (handle === 'rotate') return 'grab';
+    const at = handlePositions(f.t, f.box, view.k), angle = Math.atan2(at[handle].y - at.centre.y, at[handle].x - at.centre.x);
+    return RESIZE_CURSORS[((Math.round(angle / (Math.PI / 4)) % 4) + 4) % 4];
+  }
 
   // Pointer input ----------------------------------------------------------------------
 
@@ -716,7 +1284,9 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     if (!guides.snap && !guides.corners) snapMark = null;
     renderChrome();requestDraw();
   }
-  const snapActive = () => (guides.snap || guides.corners) && tool().kind === 'drag' && editable();
+  // Constrain and From centre reshape the box from the pointer, so a shape using them does not snap.
+  const boxOptions = () => Boolean(tool().box) && (settings.constrain || settings.fromCentre);
+  const snapActive = () => (guides.snap || guides.corners) && tool().kind === 'drag' && editable() && !boxOptions();
   // What is drawn near the pointer to snap to, when corner snapping is on,
   // as {x, y} on pixel edges; an axis without a target is null. A corner
   // gives both. Without one, a straight edge under the pointer gives the
@@ -764,7 +1334,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   }
   // The two ends of a shape for the pointer at `p`, and the snap marker.
   // `start` is the result from the press: a line and a gradient keep their
-  // first pixel, a rectangle keeps its first corner. Each axis snaps on its
+  // first pixel, a rectangle or an ellipse keeps its first corner. Each axis snaps on its
   // own: to something drawn when there is a target, else to the grid when
   // the grid snap is on, else not at all.
   function shapeEnds(p, start) {
@@ -774,7 +1344,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     const axes = [['x', p.fx, p.x, d.width, guides.gridW], ['y', p.fy, p.y, d.height, guides.gridH]];
     // The marker stands on the targets; on an axis without one it follows the pointer.
     const markOf = marks => marks.x === null && marks.y === null ? null : {x: marks.x ?? p.fx, y: marks.y ?? p.fy};
-    if (tool().id === 'rectangle') {
+    if (tool().box) {
       // The first corner, per axis: a pixel edge when snapped, and the pixel under the pointer.
       const anchor = start?.anchor ?? Object.fromEntries(axes.map(([key, position, cell, size, step]) =>
         [key, {edge: found[key] ?? (guides.snap ? nearest(snapEdges(size, step, guides.centre), position) : null), cell}]));
@@ -801,6 +1371,12 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     }
     return {from: start?.from ?? point, to: point, mark: markOf(marks)};
   }
+  // Draws a drag tool's shape between two ends. A box shape takes its box
+  // through Constrain and From centre, and its Filled or Outline choice.
+  function drawShape(t, stroke, from, to) {
+    if (boxOptions()) ({from, to} = shapeBox(from, to, {constrain: settings.constrain, fromCentre: settings.fromCentre}));
+    t.draw(stroke, from, to, settings.shapeFill[t.id] === 'outline');
+  }
   const brushSize = () => brush.size;
   // Pen pressure changes size or opacity when the brush asks for it; a mouse
   // reports a fixed pressure and is ignored.
@@ -812,7 +1388,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   }
   function snapshot(event) {
     return {clientX: event.clientX, clientY: event.clientY, button: event.button === 2 ? 2 : event.button === 1 ? 1 : 0, pointerId: event.pointerId,
-      pointerType: event.pointerType || 'mouse', altKey: event.altKey, pressure: event.pressure};
+      pointerType: event.pointerType || 'mouse', altKey: event.altKey, shiftKey: event.shiftKey, pressure: event.pressure};
   }
   function pickAt(p) {
     const colour = pick(surfaceOf(frameId()), p.x, p.y);
@@ -842,8 +1418,14 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     onInteract();
     const seed = brush.seed ?? Math.floor(Math.random() * 0x100000000);
     const modes = doc().format === 'field' ? {colour: brush.modes.colour} : brush.modes;
+    // The selection and lock transparency limit every stroke. The lock keeps
+    // alpha, so an erase under it changes nothing (7.1); the status line says why.
+    const mask = currentMask(), lockAlpha = settings.lockAlpha, lockedErase = erase && lockAlpha && doc().format !== 'field';
+    if (lockedErase) message(LOCKED_ERASE);
+    else if (statusLine.textContent === LOCKED_ERASE) message('');
     const options = {colour: picker.colour, colour2: picker.colour2, modes, erase, size: brush.size, shape: brush.shape, opacity: brush.opacity,
-      density: brush.density, type: typeOf(t)?.id ?? null};
+      density: brush.density, type: typeOf(t)?.id ?? null, mask, lockAlpha, mirror: t.mirror ? {...mirror} : null,
+      pixelPerfect: t.id === 'pen' && settings.pixelPerfect};
     // One stroke per frame of the scope, each with its own copy of the frame
     // from before the stroke and its weight; they are recorded together.
     const strokes = () => targets().map((target, index) => {
@@ -859,26 +1441,51 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       gesture = {...base, type: 'stroke', entries, base: entries[0].base, last: point, path: [point]};
     } else if (t.kind === 'drag') {
       const entries = strokes(), ends = shapeEnds({...p, pressed: true});
-      for (const entry of entries) t.draw(entry.stroke, ends.from, ends.to);
+      for (const entry of entries) drawShape(t, entry.stroke, ends.from, ends.to);
       gesture = {...base, type: 'drag', entries, base: entries[0].base, ends, from: ends.from, to: ends.to};
       snapMark = ends.mark;
     } else if (t.kind === 'fill') {
       if (inside(s, p.x, p.y)) {
-        editFrames(targets().map(target => target.id), (target, weight) => floodFill(target, p.x, p.y, {colour: options.colour, erase, opacity: brush.opacity * weight}) || undefined);
+        const fill = {colour: options.colour, erase, tolerance: settings.tolerance.fill, contiguous: settings.contiguous.fill, mask, lockAlpha};
+        editFrames(targets().map(target => target.id), (target, weight) => floodFill(target, p.x, p.y, {...fill, opacity: brush.opacity * weight}) || undefined);
       }
+      requestDraw();
+      return false;
+    } else if (t.kind === 'replace') {
+      replaceAt(p);
+      requestDraw();
+      return false;
+    } else if (t.kind === 'wand') {
+      if (inside(s, p.x, p.y)) applySelection(wandMask(s, p.x, p.y, {tolerance: settings.tolerance.wand, contiguous: settings.contiguous.wand}), modeOf(event));
       requestDraw();
       return false;
     } else if (t.kind === 'pick') {
       pickAt(p);
       gesture = {...base, type: 'pick'};
     } else if (t.kind === 'select') {
-      const within = selection && p.x >= selection.x && p.y >= selection.y && p.x < selection.x + selection.w && p.y < selection.y + selection.h;
+      // A press inside the selection moves its pixels; elsewhere, or while
+      // adding or subtracting, it draws a rectangle.
+      const mode = modeOf(event), within = mask && inside(s, p.x, p.y) && mask[p.y * s.width + p.x] && mode === 'replace';
       const entry = {id, data: s.data, base: s.data.slice()};
-      if (within) gesture = {...base, type: 'move', entries: [entry], base: entry.base, from: p, rect: {...selection}, shown: {...selection}};
-      else gesture = {...base, type: 'marquee', from: p, rect: rectFrom(s, p, p), moved: false};
+      if (within) gesture = {...base, type: 'move', entries: [entry], base: entry.base, from: p, mask, shown: mask};
+      else gesture = {...base, type: 'marquee', from: p, rect: rectFrom(s, p, p), moved: false, mode};
+    } else if (t.kind === 'lasso') {
+      if (settings.lasso === 'polygon') gesture = {...base, type: 'corner', point: cornerOf(p), mode: modeOf(event)};
+      else gesture = {...base, type: 'lasso', points: [{x: p.fx, y: p.fy}], mode: modeOf(event)};
     } else if (t.kind === 'shift') {
       const entries = targets().map(target => { const data = doc().pixels.get(target.id);return {id: target.id, data, base: data.slice()}; });
       gesture = {...base, type: 'shift', entries, base: entries[0].base, from: p};
+    } else if (t.kind === 'transform') {
+      // A drag on a handle changes the float only; Apply records it. A
+      // finger held on the crosshair begins with `pivot` (see holdTouch).
+      const f = currentFloat(), point = {x: p.fx, y: p.fy};
+      if (!f) { message('Nothing to transform: select pixels or draw something first.');return false; }
+      const handle = event.button === 2 ? null : event.pivot ? 'pivot' : hitHandle(f.t, f.box, point, {zoom: view.k, radius: hitRadius(event.pointerType)});
+      const hold = event.button !== 2 && !event.pivot && holdsPivot(f, point, event.pointerType);
+      if (!handle && !hold) return false;
+      gesture = {...base, type: 'handle', float: f, before: f.t, point, origin: {x: event.clientX, y: event.clientY}, hold,
+        drag: handle && beginDrag(f.t, f.box, handle, point)};
+      if (hold && event.pointerType !== 'touch') holdPivot(gesture);
     }
     requestDraw();
     return Boolean(gesture);
@@ -909,18 +1516,27 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
         g.rect = rectFrom(surfaceOf(g.id), g.from, p);
       } else if (g.type === 'move' || g.type === 'shift') {
         g.delta = {x: p.x - g.from.x, y: p.y - g.from.y};
+      } else if (g.type === 'lasso') {
+        // A point per screen pixel travelled keeps the path short at any zoom.
+        const last = g.points.at(-1);
+        if (Math.hypot(p.fx - last.x, p.fy - last.y) * view.k >= 1) g.points.push({x: p.fx, y: p.fy});
+      } else if (g.type === 'corner') {
+        g.point = cornerOf(p);
+      } else if (g.type === 'handle') {
+        if (g.hold && Math.hypot(item.clientX - g.origin.x, item.clientY - g.origin.y) >= TOUCH_DRAW_THRESHOLD) g.hold = false;
+        if (g.drag) g.float.t = dragTransform(g.drag, {x: p.fx, y: p.fy}, {snap: settings.snapAngle, free: settings.freeScale});
       }
-      hover = {x: p.x, y: p.y};
+      hover = {x: p.x, y: p.y, fx: p.fx, fy: p.fy};
     }
     // Shapes, moves and shifts are redrawn once per event from the copy taken at pointer down.
     if (g.type === 'stroke' && g.replay) replayStroke(g);
-    else if (g.type === 'drag') for (const entry of g.entries) { resetStroke(entry.stroke);tool().draw(entry.stroke, g.from, g.to); }
+    else if (g.type === 'drag') for (const entry of g.entries) { resetStroke(entry.stroke);drawShape(tool(), entry.stroke, g.from, g.to); }
     else if (g.type === 'move' && g.delta) {
       g.data.set(g.base);
-      g.shown = moveRect(surfaceOf(g.id), g.rect, g.delta.x, g.delta.y) ?? {...g.rect, w: 0, h: 0};
+      g.shown = moveMasked(surfaceOf(g.id), g.mask, g.delta.x, g.delta.y);
     } else if (g.type === 'shift' && g.delta) {
       for (const entry of g.entries) if (doc().pixels.get(entry.id) === entry.data) shift(surfaceOf(entry.id), g.delta.x, g.delta.y, entry.base);
-    }
+    } else if (g.type === 'handle') renderOptions();
     requestDraw();
   }
   // With 'along stroke' values the colour of every pixel depends on where the
@@ -946,8 +1562,15 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     if (g.type === 'stroke' || g.type === 'drag' || g.type === 'shift') commitInPlace(g);
     else if (g.type === 'move') {
       commitInPlace(g);
-      selection = g.shown && g.shown.w > 0 ? g.shown : null;
-    } else if (g.type === 'marquee') selection = g.moved ? g.rect : null;
+      setMask(g.shown);
+    } else if (g.type === 'marquee') {
+      // A click without a drag selects nothing in Replace mode and leaves the selection otherwise.
+      const d = doc();
+      if (g.moved && g.rect) applySelection(rectMask(d.width, d.height, g.rect), g.mode);
+      else if (g.mode === 'replace') setMask(null);
+    } else if (g.type === 'lasso') applySelection(lassoMask(doc().width, doc().height, g.points), g.mode);
+    else if (g.type === 'corner') addCorner(g.point, g.mode, g.pointerType);
+    else if (g.type === 'handle') endHandleDrag(g);
     else if (g.type === 'pick' && tool().kind === 'pick') setTool(previousTool);
     requestDraw();renderOptions();
   }
@@ -958,6 +1581,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     gesture = null;
     release(g.pointerId);
     if (g.type === 'pan') view = g.view;
+    else if (g.type === 'handle') { g.float.t = g.before;renderOptions(); }
     else restoreInPlace(g);
     requestDraw();
     return true;
@@ -969,18 +1593,55 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     if (!g) return;
     gesture = null;release(g.pointerId);
     if (['stroke', 'drag', 'shift', 'move'].includes(g.type)) commitInPlace(g);
-    if (g.type === 'move') selection = g.shown && g.shown.w > 0 ? g.shown : null;
+    if (g.type === 'move') setMask(g.shown);
+    if (g.type === 'handle') endHandleDrag(g);
     requestDraw();
+  }
+  // Undo and redo from the buttons, the keys and the finger taps. A stroke in
+  // progress is recorded first, so undo takes it back as a whole. A pending
+  // transform is the newest change: undo cancels it, and nothing is redone
+  // past it.
+  function undoStep() {
+    if (cancelFloat()) return true;
+    commitGesture();
+    return session.undo();
+  }
+  function redoStep() {
+    if (floatPending()) return false;
+    commitGesture();
+    return session.redo();
   }
   const capture = id => { try { display.setPointerCapture?.(id); } catch {} };
   const release = id => { try { if (display.hasPointerCapture?.(id)) display.releasePointerCapture(id); } catch {} };
 
   // Touch: one finger draws once it has moved 6 pixels, a second finger
-  // cancels the stroke and pans (and pinches to zoom), and touches within
-  // 800 ms of pen input are palm contacts and draw nothing.
+  // cancels the stroke and pans (and pinches to zoom), a quick tap of two
+  // fingers undoes and of three redoes, and touches within 800 ms of pen
+  // input are palm contacts and do nothing.
   function resetTouch() {
-    Object.assign(touch, {mode: 'idle', primaryId: null, start: null, centroid: null, spread: null, blockDrawing: false});
+    clearTimeout(touch.hold);
+    Object.assign(touch, {mode: 'idle', primaryId: null, start: null, centroid: null, spread: null, blockDrawing: false,
+      maxPointers: 0, startedAt: 0, landedAt: 0, travel: 0, before: null, hold: null});
     touch.pointers.clear();
+  }
+  // A finger waits before it draws (touchMove), so one held still on the
+  // crosshair of a transform box that a press cannot grab begins a pivot
+  // drag when PIVOT_HOLD_MS have passed, unless more fingers came or it moved.
+  function holdTouch() {
+    const start = touch.start, f = tool().kind === 'transform' && !touch.blockDrawing ? currentFloat() : null;
+    const p = f && locate(start);
+    if (!f || !holdsPivot(f, {x: p.fx, y: p.fy}, 'touch')) return;
+    touch.hold = setTimeout(() => {
+      touch.hold = null;
+      if (touch.mode !== 'pending' || touch.start !== start || gesture) return;
+      if (begin({...start, pivot: true})) { touch.mode = 'drawing';requestDraw(); }
+    }, PIVOT_HOLD_MS);
+  }
+  // 2 or 3 when the touches that just ended were a multi-finger tap, else 0.
+  function fingerTap() {
+    const now = Date.now(), count = touch.maxPointers;
+    if (count < 2 || count > 3 || touch.blockDrawing || now < penUntil || touch.travel > TAP_TRAVEL) return 0;
+    return touch.landedAt - touch.startedAt <= TAP_LAND_MS && now - touch.startedAt <= TAP_LIFT_MS ? count : 0;
   }
   function touchShape() {
     const points = [...touch.pointers.values()];
@@ -991,6 +1652,8 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   }
   function beginTouchPan() {
     touch.mode = 'panning';
+    // A tap puts back the little pan and zoom its fingers made.
+    touch.before = {view: {...view}, autoFit};
     Object.assign(touch, touchShape());
   }
   function cancelTouchForPen() {
@@ -1000,10 +1663,14 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   function touchDown(event) {
     event.preventDefault();
     capture(event.pointerId);
-    touch.pointers.set(event.pointerId, {x: event.clientX, y: event.clientY});
+    const now = Date.now();
+    touch.pointers.set(event.pointerId, {x: event.clientX, y: event.clientY, fromX: event.clientX, fromY: event.clientY});
+    touch.maxPointers = Math.max(touch.maxPointers, touch.pointers.size);
+    touch.landedAt = now;
     if (touch.mode === 'panning') { Object.assign(touch, touchShape());return; }
     if (touch.mode === 'idle') {
-      Object.assign(touch, {mode: 'pending', primaryId: event.pointerId, start: snapshot(event), blockDrawing: Date.now() < penUntil});
+      Object.assign(touch, {mode: 'pending', primaryId: event.pointerId, start: snapshot(event), blockDrawing: now < penUntil, startedAt: now});
+      holdTouch();
       return;
     }
     if (touch.pointers.size >= 2) {
@@ -1016,6 +1683,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     if (!point) return;
     event.preventDefault();
     point.x = event.clientX;point.y = event.clientY;
+    touch.travel = Math.max(touch.travel, Math.hypot(point.x - point.fromX, point.y - point.fromY));
     if (touch.mode === 'panning') {
       const {centroid, spread} = touchShape();
       if (centroid && touch.centroid) {
@@ -1035,8 +1703,8 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     if (event.pointerId !== touch.primaryId) return;
     if (touch.mode === 'pending') {
       const distance = Math.hypot(event.clientX - touch.start.clientX, event.clientY - touch.start.clientY);
-      // A fill is a tap; it waits for release so a second finger can still pan.
-      if (touch.blockDrawing || distance < TOUCH_DRAW_THRESHOLD || tool().kind === 'fill') return;
+      // A fill, a wand and a replace are taps; they wait for release so a second finger can still pan.
+      if (touch.blockDrawing || distance < TOUCH_DRAW_THRESHOLD || TAP_KINDS.has(tool().kind)) return;
       touch.mode = 'drawing';
       begin(touch.start);
       move(event);
@@ -1048,7 +1716,15 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     event.preventDefault();
     if (touch.mode === 'panning') {
       touch.pointers.delete(event.pointerId);
-      if (!touch.pointers.size) resetTouch();else Object.assign(touch, touchShape());
+      if (touch.pointers.size) { Object.assign(touch, touchShape());return; }
+      const taps = fingerTap(), before = touch.before;
+      resetTouch();
+      // The first finger's stroke was dropped when the second landed, so the tap records nothing of its own.
+      if (taps) {
+        if (before) { view = before.view;autoFit = before.autoFit; }
+        if (taps === 2) undoStep();else redoStep();
+        requestDraw();
+      }
       return;
     }
     if (event.pointerId !== touch.primaryId) { touch.pointers.delete(event.pointerId);return; }
@@ -1087,8 +1763,9 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     if (event.pointerType === 'touch' && touch.mode !== 'idle') { touchMove(event);return; }
     if (gesture) { move(event);return; }
     const p = locate(event), ends = snapActive() ? shapeEnds(p) : null;
-    hover = ends?.to ?? {x: p.x, y: p.y};
+    hover = ends?.to ?? {x: p.x, y: p.y, fx: p.fx, fy: p.fy};
     snapMark = ends?.mark ?? null;
+    if (tool().kind === 'transform') display.style.cursor = spaceHeld ? '' : handleCursor(p, event.pointerType);
     showPosition(p);
     requestDraw();
   });
@@ -1151,18 +1828,35 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     const button = event.target.closest('button');
     if (!button || button.disabled) return;
     if (button.dataset.tool) setTool(button.dataset.tool);
+    else if (button.dataset.more) scrollRow(button.parentElement.firstElementChild, Number(button.dataset.more));
     else if (button.dataset.transform) transform(button.dataset.transform);
     else if (button.dataset.guide) setGuides({[button.dataset.guide]: !guides[button.dataset.guide]});
+    else if (button.dataset.mirror) setMirror({[button.dataset.mirror]: !mirror[button.dataset.mirror]});
     else if (button.dataset.shape) { brush.shape = button.dataset.shape;renderOptions();requestDraw(); }
+    else if (button.dataset.lasso) setToolOptions({lasso: button.dataset.lasso});
+    else if (button.dataset.polygon) { if (button.dataset.polygon === 'done') closePolygon();else cancelPolygon(); }
+    else if (button.dataset.shapeFill) setToolOptions({shapeFill: {[toolId]: button.dataset.shapeFill}});
+    else if (button.dataset.contiguous) setToolOptions({contiguous: {[toolId]: button.dataset.contiguous === 'true'}});
+    else if (button.dataset.replaceScope) setToolOptions({replaceScope: button.dataset.replaceScope});
+    else if (button.dataset.box) setToolOptions({[button.dataset.box]: !settings[button.dataset.box]});
+    else if (button.matches('[data-pixel-perfect]')) setToolOptions({pixelPerfect: !settings.pixelPerfect});
+    else if (button.matches('[data-lock-alpha]')) setToolOptions({lockAlpha: !settings.lockAlpha});
+    else if (button.dataset.selectionMode) setSelectionMode(button.dataset.selectionMode);
+    else if (button.dataset.select === 'all') selectAll();
+    else if (button.dataset.select === 'none') deselect();
+    else if (button.dataset.select === 'invert') invertSelection();
     else if (button.matches('[data-copy]')) copySelection();
     else if (button.matches('[data-cut]')) cutSelection();
     else if (button.matches('[data-paste]')) pasteClipboard();
     else if (button.matches('[data-clear]')) clearSelection();
-    else if (button.matches('[data-deselect]')) deselect();
     else if (button.matches('[data-tween-run]')) tween();
-    // A stroke in progress is recorded first, so undo takes it back as a whole.
-    else if (button.matches('[data-undo]')) { commitGesture();session.undo(); }
-    else if (button.matches('[data-redo]')) { commitGesture();session.redo(); }
+    else if (button.dataset.float === 'apply') applyFloat();
+    else if (button.dataset.float === 'cancel') cancelFloat();
+    else if (button.dataset.float === 'turn') turnFloat();
+    else if (button.dataset.float) flipFloat(button.dataset.float === 'flip-y' ? 'y' : 'x');
+    else if (button.dataset.floatOption) setToolOptions({[button.dataset.floatOption]: !settings[button.dataset.floatOption]});
+    else if (button.matches('[data-undo]')) undoStep();
+    else if (button.matches('[data-redo]')) redoStep();
     else if (button.matches('[data-zoom-in]')) zoomStep(1);
     else if (button.matches('[data-zoom-out]')) zoomStep(-1);
     else if (button.matches('[data-canvas-fit]')) fit();
@@ -1182,6 +1876,10 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     if (input.matches('[data-size]')) { sizing = true;setBrushSize(sizeFromSlider(input.value)); }
     else if (input.matches('[data-opacity]')) { brush.opacity = clamp(Number(input.value) / 100, 0.01, 1);renderOptions(); }
     else if (input.matches('[data-density]')) { brush.density = clamp(Math.round(Number(input.value)) || brush.density, 1, 100);renderOptions(); }
+    else if (input.matches('[data-tolerance]') || (input.matches('[data-tolerance-number]') && input.value !== '')) setToolOptions({tolerance: {[toolId]: input.value}});
+    // An emptied field waits for a number.
+    else if (input.matches('[data-float-angle]') && input.value !== '') setFloatTransform({rotation: Number(input.value)});
+    else if (input.matches('[data-float-scale]') && input.value !== '') setFloatTransform({['scale_' + input.dataset.floatScale]: Number(input.value) / 100});
   });
   // The slider's own arrow keys would move it a thousandth of the track;
   // they step the size by one pixel instead.
@@ -1199,11 +1897,14 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     if (input.matches('[data-size]')) { sizing = false;requestDraw(); }
     else if (input.matches('[data-brush-type]')) { setBrushType(input.value);renderOptions();requestDraw(); }
     else if (input.matches('[data-tween-mode]')) { tweenMode = TWEEN_MODES.includes(input.value) ? input.value : 'dissolve'; }
+    // A value typed out of range shows as the one kept.
+    else if (input.matches('[data-tolerance-number]')) input.value = String(settings.tolerance[toolId] ?? 0);
   });
 
   function transform(kind) {
     if (!editable()) return;
     onInteract();
+    settleFloat();
     editFrames(targets().map(target => target.id), s => {
       if (kind === 'flip-x') flip(s, 'x');
       else if (kind === 'flip-y') flip(s, 'y');
@@ -1212,15 +1913,18 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     });
     requestDraw();
   }
-  // Fills the blank frames after the selected frame, up to the next drawn
-  // frame of the edge, as one undo step.
-  function tween() {
+  // Fills the blank frames after the selected frame's hold, up to the next
+  // drawn frame of the edge, as one undo step, in the tool's mode or `mode`
+  // (the dope sheet's cel menu names one).
+  function tween(mode = tweenMode) {
     const f = session.frame;
     if (!editable() || !f) return false;
     onInteract();
+    settleFloat();
     try {
-      const span = tweenSpan(doc(), f.edge, f.index);
-      session.edit(d => tweenEdge(d, f.edge, f.index, tweenMode), {frames: span.ids, edge: f.edge});
+      // With a selection only its pixels are tweened; the rest of each frame stays.
+      const span = tweenSpan(doc(), f.edge, f.index), mask = currentMask(), how = TWEEN_MODES.includes(mode) ? mode : tweenMode;
+      session.edit(d => tweenEdge(d, f.edge, f.index, how, {mask}), {frames: span.ids, edge: f.edge});
       paintVersion++;
       message(`Tweened ${span.ids.length} frame${span.ids.length === 1 ? '' : 's'}`);
       requestDraw();
@@ -1231,18 +1935,20 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     }
   }
   function copySelection() {
-    const s = surfaceOf(frameId());
-    if (!s || !selection) return false;
-    clipboard = copyRect(s, selection);
+    settleFloat();
+    const s = surfaceOf(frameId()), mask = currentMask();
+    if (!s || !mask) return false;
+    clipboard = copyMasked(s, mask);
     message(`Copied ${clipboard.width} × ${clipboard.height}`);
     renderOptions();
     return true;
   }
   function clearSelection() {
-    if (!editable() || !selection) return false;
+    settleFloat();
+    const mask = currentMask();
+    if (!editable() || !mask) return false;
     onInteract();
-    const area = selection;
-    editFrame(frameId(), s => clearRect(s, area));
+    editFrame(frameId(), s => clearMasked(s, mask));
     requestDraw();
     return true;
   }
@@ -1252,24 +1958,49 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     message(`Cut ${clipboard.width} × ${clipboard.height}`);
     return true;
   }
-  // Pastes at the selection's corner, or the frame's top-left, and selects
-  // the pasted pixels so they can be moved at once.
+  // Pastes at the corner of the selection's bounds, or the frame's top-left,
+  // into the selected pixels only, and selects the pasted pixels so they can
+  // be moved at once.
   function pasteClipboard() {
     if (!editable() || !clipboard) return false;
     onInteract();
-    const x = selection?.x ?? 0, y = selection?.y ?? 0, clip = clipboard;
-    let pasted = null;
-    editFrame(frameId(), s => { pasted = paste(s, clip, x, y); });
-    if (pasted) { selection = pasted;if (toolId !== 'select') setTool('select'); }
+    settleFloat();
+    const d = doc(), mask = currentMask(), bounds = mask && maskBounds(mask, d.width), clip = clipboard;
+    const x = bounds?.x ?? 0, y = bounds?.y ?? 0;
+    editFrame(frameId(), s => { paste(s, clip, x, y, mask); });
+    const pasted = pastedMask(d.width, d.height, clip, x, y);
+    if (mask) for (let index = 0; index < pasted.length; index++) if (!mask[index]) pasted[index] = 0;
+    if (pasted.some(Boolean)) { setMask(pasted);if (toolId !== 'select') setTool('select'); }
     message('Pasted');
     requestDraw();renderOptions();
     return true;
   }
   function deselect() {
+    settleFloat();
     if (!selection) return false;
-    selection = null;
-    requestDraw();renderOptions();
+    setMask(null);
     return true;
+  }
+  // Replace colour at a tap: the tapped colour, within the tolerance, becomes
+  // the first colour in the drawings of the chosen scope, as one undo step.
+  function replaceAt(p) {
+    const d = doc(), f = session.frame, from = pick(surfaceOf(frameId()), p.x, p.y);
+    if (!from || !f) return false;
+    onInteract();
+    // This edge means the active layer's drawings on it; all drawings are the
+    // ones any drawing cel of any graph refers to.
+    const edgeIds = (celsOf(edgeById(d, f.edge)) ?? []).filter(id => id !== null), allIds = poolOrder(d);
+    const ids = replaceTargets(settings.replaceScope, frameId(), edgeIds, allIds).filter(id => d.pixels.has(id));
+    const options = {tolerance: settings.tolerance.replace, mask: currentMask(), lockAlpha: settings.lockAlpha}, to = picker.colour;
+    let pixels = 0, drawings = 0;
+    const result = editFrames(ids, target => {
+      const changed = replaceColour(target, from, to, options);
+      if (changed) { pixels += changed;drawings++; }
+      return changed > 0 || undefined;
+    });
+    if (result !== undefined) message(`Replaced ${pixels} pixel${pixels === 1 ? '' : 's'}${drawings > 1 ? ` in ${drawings} drawings` : ''}`);
+    else if (!pixels) message('No pixel changed: the colour is already the first colour, or nothing matched.');
+    return result !== undefined;
   }
 
   // Keys (6.9). Space pans while held and plays or pauses when tapped.
@@ -1280,8 +2011,14 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     if (target?.closest?.(TEXT_TARGETS)) return false;
     const key = event.key, lower = key.length === 1 ? key.toLowerCase() : key, command = event.metaKey || event.ctrlKey;
     if (command && !event.altKey) {
-      // Undo while drawing first records the stroke, so it is undone as a whole.
-      if (lower === 'z' || lower === 'y') { commitGesture();return false; }
+      // Undo while drawing first records the stroke, so it is undone as a
+      // whole. A pending transform is undone by cancelling it (see undoStep).
+      if (lower === 'z' || lower === 'y') {
+        if (!floatPending()) { commitGesture();return false; }
+        event.preventDefault();
+        if (lower === 'z' && !event.shiftKey) cancelFloat();
+        return true;
+      }
       if (lower === 'c' && selection) { event.preventDefault();return copySelection(); }
       if (lower === 'x' && selection && editable()) { event.preventDefault();return cutSelection(); }
       if (lower === 'v' && clipboard && editable()) { event.preventDefault();return pasteClipboard(); }
@@ -1296,9 +2033,13 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     }
     if (key === 'Escape') {
       if (gesture) { event.preventDefault();cancelGesture();return true; }
+      if (floatPending()) { event.preventDefault();return cancelFloat(); }
+      if (polygon) { event.preventDefault();return cancelPolygon(); }
       if (selection) { event.preventDefault();return deselect(); }
       return false;
     }
+    if (key === 'Enter' && polygon && !target?.closest?.('button')) { event.preventDefault();closePolygon();return true; }
+    if (key === 'Enter' && floatPending() && !target?.closest?.('button')) { event.preventDefault();applyFloat();return true; }
     if ((key === 'Delete' || key === 'Backspace') && selection && editable()) { event.preventDefault();return clearSelection(); }
     if (key === '+' || key === '=') { event.preventDefault();zoomStep(1);return true; }
     if (key === '-' || key === '_' || key === '−') { event.preventDefault();zoomStep(-1);return true; }
@@ -1320,7 +2061,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   function update(event) {
     if (['open', 'close', 'reload'].includes(event.reason)) {
       cancelGesture();
-      selection = null;autoFit = true;preview = null;message('');
+      selection = null;polygon = null;float = null;lastEntry = null;autoFit = true;preview = null;message('');
     } else if (gesture && ['undo', 'redo'].includes(event.reason) && doc()?.pixels.get(gesture.id) !== gesture.data) {
       // The frame was replaced under the stroke.
       release(gesture.pointerId);
@@ -1328,7 +2069,19 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     } else if (gesture && (event.reason === 'select' || event.reason === 'frame') && frameId() !== gesture.id) {
       commitGesture();
     }
-    if (selection && doc()) selection = clipRect(surfaceOf(frameId()) ?? {width: doc().width, height: doc().height}, selection);
+    // A pending transform belongs to its frame: it is applied when another
+    // frame shows, and dropped when its frame was replaced (by an undo, a
+    // resize or a reload). Edits settle it before they are recorded.
+    if (float && doc()?.pixels.get(float.id) !== float.data) { if (gesture?.type === 'handle') cancelGesture();float = null; }
+    else if (floatPending() && frameId() !== float.id) applyFloat();
+    if (event.reason === 'edit') lastEntry = event.entry ?? null;
+    const step = (event.reason === 'undo' || event.reason === 'redo') && event.entry ? selectionSteps.get(event.entry) : null;
+    if (step && doc()) {
+      // Only a selection nobody has changed since is moved back or forth.
+      const [from, to] = event.reason === 'undo' ? [step.after, step.before] : [step.before, step.after];
+      if (selection === from && to.length === doc().width * doc().height) { selection = to;selectionWidth = doc().width; }
+    }
+    if (selection && doc() && selection.length !== doc().width * doc().height) refitSelection(doc().width, doc().height);
     picker.update();
     renderChrome();
     syncView();
@@ -1366,8 +2119,57 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     // The second colour of the value modes, noise and the gradient.
     get colour2() { return picker.colour2; },
     setColour2(colour) { picker.set(colour, 'second');picker.refresh(); },
-    get selection() { return selection && {...selection}; },
-    setSelection(rect) { selection = rect && doc() ? clipRect({width: doc().width, height: doc().height}, rect) : null;renderOptions();requestDraw(); },
+    // The bounds {x, y, w, h} of the selected pixels, or null.
+    get selection() { return selection && maskBounds(selection, selectionWidth); },
+    // The selection as a mask (see anim-paint.js), or null.
+    get mask() { return selection && selection.slice(); },
+    // Selects a rectangle {x, y, w, h}, a mask of the document's size, or nothing (null).
+    setSelection(value) {
+      settleFloat();
+      const d = doc();
+      if (!value || !d) return setMask(null);
+      if (!ArrayBuffer.isView(value)) return setMask(rectMask(d.width, d.height, value));
+      if (value.length !== d.width * d.height) throw new Error('The selection mask does not match the frame size');
+      setMask(Uint8Array.from(value, byte => byte ? 1 : 0));
+    },
+    get selectionMode() { return selectionMode; },
+    setSelectionMode,
+    selectAll,
+    selectNone: deselect,
+    invertSelection,
+    // The polygon lasso's corners so far, or null when none is open.
+    get polygon() { return polygon && polygon.points.map(point => ({...point})); },
+    closePolygon,
+    // Tolerance, contiguous, lasso, shapeFill, constrain, fromCentre,
+    // replaceScope, lockAlpha and pixelPerfect; see `settings`.
+    get toolOptions() { return JSON.parse(JSON.stringify(settings)); },
+    setToolOptions,
+    // {x, y}: which mirror axes are on.
+    get mirror() { return {...mirror}; },
+    setMirror,
+    // Transform selection, while its tool is active: the floated box {x, y,
+    // w, h}, the transform {x, y, rotation, scale_x, scale_y, pivot} (see
+    // anim-handles.js) and whether it is pending (changed, not applied), or
+    // null when nothing floats.
+    get floating() {
+      const f = currentFloat();
+      return f && {box: {...f.box}, ...f.t, pivot: [...f.t.pivot], pending: floatPending()};
+    },
+    setFloating: setFloatTransform,
+    flipFloating: flipFloat,
+    turnFloating: turnFloat,
+    applyFloating: applyFloat,
+    cancelFloating: cancelFloat,
+    // Applies a pending transform, as its own undo step, before something
+    // else edits the document, reads its pixels or saves it.
+    settle: settleFloat,
+    // Whether the view shows the canvas. While hidden the marching ants stop;
+    // showing it paints again, which starts them.
+    setVisible(value) {
+      visible = Boolean(value);
+      if (!visible) { clearTimeout(antsTimer);antsTimer = null; }
+      else requestDraw();
+    },
     get clipboard() { return clipboard; },
     copy: copySelection,
     cut: cutSelection,
@@ -1379,20 +2181,21 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     // output. `null` returns to the selected frame.
     setPreview(frame) {
       cancelGesture();
+      settleFloat();
       preview = frame === null || frame === undefined ? null : typeof frame === 'object' ? {frame: frame.frame ?? null} : {frame};
       renderedOptions = '';
       draw();
     },
     get previewing() { return Boolean(preview); },
     // True while a gesture is changing pixels that are not recorded yet.
-    get drawing() { return Boolean(gesture) && gesture.type !== 'pan' && gesture.type !== 'marquee' && gesture.type !== 'pick'; },
+    get drawing() { return Boolean(gesture) && !['pan', 'marquee', 'pick', 'lasso', 'corner', 'handle'].includes(gesture.type); },
     // The frame id on show, or null for nothing or the empty output.
     get shownFrame() { return previewEmpty() ? null : frameId(); },
     draw,
     destroy() {
       destroyed = true;
-      clearTimeout(drawFallback);
-      observer?.disconnect();themeObserver?.disconnect();
+      clearTimeout(drawFallback);clearTimeout(antsTimer);clearTimeout(holdTimer);clearTimeout(touch.hold);
+      observer?.disconnect();themeObserver?.disconnect();rowObserver?.disconnect();
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
       cancelGesture();

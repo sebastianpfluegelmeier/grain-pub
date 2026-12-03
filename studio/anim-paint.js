@@ -1,6 +1,7 @@
 // Pixel operations for the animation editor (docs/animation-graph-plan.md
-// 6.6), on the typed arrays of the in-memory document. Nothing here touches
-// the DOM, so every tool can be tested on plain buffers.
+// 6.6 and docs/animation-suite.md 7.1), on the typed arrays of the in-memory
+// document. Nothing here touches the DOM, so every tool can be tested on
+// plain buffers.
 //
 // A surface is `{format, width, height, data}`, where `data` is one frame:
 // 1 byte per pixel for Field, grey and alpha for Matte, RGBA for Image, all
@@ -127,15 +128,23 @@ export function encodeValue(value) {
 // (0..1, brush opacity times pen pressure) over the pixel in `base` at `bo`,
 // using source-over on straight 8-bit alpha. With `erase` the alpha is
 // lowered by `strength` instead and the colour channels are kept; a Field,
-// which has no alpha, moves towards 0. The one implementation behind strokes,
-// fills and `blend`.
-function compose(format, base, bo, out, oo, colour, strength, erase) {
+// which has no alpha, moves towards 0. With `lock` (lock transparency) the
+// alpha stays as it was and the colour moves towards the paint (source-atop),
+// so painting recolours what is drawn without spreading it; a Field ignores
+// it. The one implementation behind strokes, fills and `blend`.
+function compose(format, base, bo, out, oo, colour, strength, erase, lock = false) {
   if (format === 'field') {
     const d = base[bo];
     out[oo] = erase ? clampByte(d * (1 - strength)) : clampByte(d + (colour[0] - d) * strength * colour[3] / 255);
     return;
   }
   const n = CHANNELS[format], alpha = n - 1;
+  if (lock) {
+    const t = erase ? 0 : colour[3] / 255 * strength;
+    for (let channel = 0; channel < alpha; channel++) out[oo + channel] = clampByte(base[bo + channel] + (colour[channel] - base[bo + channel]) * t);
+    out[oo + alpha] = base[bo + alpha];
+    return;
+  }
   if (erase) {
     for (let channel = 0; channel < alpha; channel++) out[oo + channel] = base[bo + channel];
     out[oo + alpha] = clampByte(base[bo + alpha] * (1 - strength));
@@ -153,12 +162,15 @@ function compose(format, base, bo, out, oo, colour, strength, erase) {
 
 // One pixel, for tests and previews: the colour that painting `colour` over
 // `pixel` gives, both as [r, g, b, a].
-export function blend(format, pixel, colour, strength = 1, erase = false) {
-  const n = CHANNELS[format];
-  const pack = value => format === 'field' ? [value[0]] : format === 'matte' ? [value[0], value[3]] : value.slice(0, 4);
-  const out = new Uint8Array(n);
-  compose(format, Uint8Array.from(pack(pixel)), 0, out, 0, normalizeColour(format, colour), strength, erase);
+export function blend(format, pixel, colour, strength = 1, erase = false, lock = false) {
+  const out = new Uint8Array(CHANNELS[format]);
+  compose(format, packColour(format, pixel), 0, out, 0, normalizeColour(format, colour), strength, erase, lock);
   return pixelAt({format, data: out}, 0);
+}
+
+// A colour as the bytes one pixel of `format` stores.
+function packColour(format, colour) {
+  return Uint8Array.from(format === 'field' ? [colour[0]] : format === 'matte' ? [colour[0], colour[3]] : colour.slice(0, 4));
 }
 
 // Brushes ---------------------------------------------------------------------
@@ -290,10 +302,16 @@ export function mixColours(a, b, t, ta = t) {
 // the gradient), modes {colour, alpha} (value modes, see above), erase, size,
 // shape, opacity (0..1), weight (0..1, scales every strength: the share of the
 // stroke that reaches a neighbouring frame), density (percent, for the dither
-// pen) and seed (for the random brushes). `base` may pass a copy taken
-// earlier, which the stroke then owns.
+// pen) and seed (for the random brushes). Every pixel a stroke paints also
+// obeys `mask` (a selection mask; null paints everywhere), `lockAlpha` (lock
+// transparency: alpha is kept and pixels of alpha 0 are left alone; ignored
+// in a Field) and `mirror` ({x, y}: the pixel is painted again at
+// x' = W - 1 - x and/or y' = H - 1 - y). `pixelPerfect` thins one-pixel pen
+// strokes (see stampBrush). `base` may pass a copy taken earlier, which the
+// stroke then owns.
 export function createStroke(s, {colour = [0, 0, 0, 255], colour2 = [0, 0, 0, 255], modes = {}, erase = false, size = 1, shape = 'square',
-  opacity = 1, weight = 1, density = 50, seed = 1, type = null} = {}, base = null) {
+  opacity = 1, weight = 1, density = 50, seed = 1, type = null, mask = null, lockAlpha = false, mirror = null, pixelPerfect = false} = {}, base = null) {
+  if (mask && mask.length !== s.width * s.height) throw new Error('The selection mask does not match the frame size');
   const stroke = {
     s, format: s.format, width: s.width, height: s.height,
     base: base ?? s.data.slice(),
@@ -311,6 +329,10 @@ export function createStroke(s, {colour = [0, 0, 0, 255], colour2 = [0, 0, 0, 25
     lastStamp: null, motion: null,
     // The pixels changed so far, as {x0, y0, x1, y1} inclusive, or null.
     bounds: null,
+    mask, lock: Boolean(lockAlpha) && s.format !== 'field',
+    mirror: mirror && (mirror.x || mirror.y) ? {x: Boolean(mirror.x), y: Boolean(mirror.y)} : null,
+    // The last pixels of a pixel-perfect stroke, as [x, y, painted first].
+    pixelPerfect: Boolean(pixelPerfect), trail: [],
   };
   return stroke;
 }
@@ -324,13 +346,20 @@ export function resetStroke(stroke) {
   stroke.bounds = null;
   stroke.random = createRandom(stroke.seed);
   stroke.lastStamp = null;stroke.motion = null;stroke.wobble = 0;
+  stroke.trail = [];
 }
 
 // The pixel offset when the stroke may paint (x, y) with `strength`, else -1.
-// Keeps the highest strength per pixel and the changed bounds.
+// Keeps the highest strength per pixel and the changed bounds. Pixels outside
+// the mask, and transparent ones under lock transparency, are never claimed.
 function claim(stroke, x, y, strength) {
   const index = y * stroke.width + x;
   if (strength <= stroke.coverage[index]) return -1;
+  if (stroke.mask && !stroke.mask[index]) return -1;
+  if (stroke.lock) {
+    const n = CHANNELS[stroke.format];
+    if (stroke.base[index * n + n - 1] === 0) return -1;
+  }
   stroke.coverage[index] = strength;
   const b = stroke.bounds;
   if (!b) stroke.bounds = {x0: x, y0: y, x1: x, y1: y};
@@ -339,23 +368,62 @@ function claim(stroke, x, y, strength) {
 }
 
 // Paints one pixel of a stroke with `strength`, keeping the highest strength
-// per pixel. Exported for brushes that choose their own pixels; `colour`
-// overrides the stroke's colour for this pixel.
+// per pixel, and its mirror images. Exported for brushes that choose their
+// own pixels; `colour` overrides the stroke's colour for this pixel. A mirror
+// image takes the same colour, so value modes mirror too.
 export function coverPixel(stroke, x, y, strength, colour = stroke.colour) {
   strength *= stroke.weight;
+  paintPixel(stroke, x, y, strength, colour);
+  const mirror = stroke.mirror;
+  if (!mirror) return;
+  const mx = stroke.width - 1 - x, my = stroke.height - 1 - y;
+  if (mirror.x) paintPixel(stroke, mx, y, strength, colour);
+  if (mirror.y) paintPixel(stroke, x, my, strength, colour);
+  if (mirror.x && mirror.y) paintPixel(stroke, mx, my, strength, colour);
+}
+function paintPixel(stroke, x, y, strength, colour) {
   const index = claim(stroke, x, y, strength);
   if (index < 0) return;
   const n = CHANNELS[stroke.format];
-  compose(stroke.format, stroke.base, index * n, stroke.s.data, index * n, colour, strength, stroke.erase);
+  compose(stroke.format, stroke.base, index * n, stroke.s.data, index * n, colour, strength, stroke.erase, stroke.lock);
+}
+
+// Calls `fn(x, y, sx, sy)` for (x, y) and each of its mirror images under the
+// stroke's mirror; sx and sy are -1 on a mirrored axis, so a brush that reads
+// pixels around the one it paints can mirror its reach too.
+function eachMirror(stroke, x, y, fn) {
+  fn(x, y, 1, 1);
+  const mirror = stroke.mirror;
+  if (!mirror) return;
+  const mx = stroke.width - 1 - x, my = stroke.height - 1 - y;
+  if (mirror.x) fn(mx, y, -1, 1);
+  if (mirror.y) fn(x, my, 1, -1);
+  if (mirror.x && mirror.y) fn(mx, my, -1, -1);
 }
 
 // For brushes that compute a whole new pixel from the stroke's base. `make`
 // gets the pixel index and the weighted strength and returns [r, g, b, a].
+// Under lock transparency the pixel keeps its alpha. Mirroring is left to
+// the caller (eachMirror), as the new pixel depends on where it is.
 function coverWith(stroke, x, y, strength, make) {
   strength *= stroke.weight;
   const index = claim(stroke, x, y, strength);
   if (index < 0) return;
-  setPixel(stroke.s, index, normalizeColour(stroke.format, make(index, strength)));
+  const colour = normalizeColour(stroke.format, make(index, strength));
+  if (stroke.lock) colour[3] = pixelAt({format: stroke.format, data: stroke.base}, index)[3];
+  setPixel(stroke.s, index, colour);
+}
+
+// Puts a pixel and its mirror images back as they were before the stroke and
+// lets the stroke paint them again.
+function restorePixel(stroke, x, y) {
+  if (!inBounds(stroke, x, y)) return;
+  const n = CHANNELS[stroke.format];
+  eachMirror(stroke, x, y, (px, py) => {
+    const index = py * stroke.width + px;
+    stroke.s.data.set(stroke.base.subarray(index * n, index * n + n), index * n);
+    stroke.coverage[index] = 0;
+  });
 }
 
 const inBounds = (stroke, x, y) => x >= 0 && y >= 0 && x < stroke.width && y < stroke.height;
@@ -438,15 +506,40 @@ export function stampJiggle(stroke, x, y, size = stroke.size, strength = stroke.
   }
 }
 
-// One stamp of the stroke's brush type (see BRUSH_TYPES).
+// One stamp of the stroke's brush type (see BRUSH_TYPES). A pixel-perfect
+// stroke of size 1 keeps its line one pixel thin: when its last three pixels
+// form an L, the corner pixel is put back as it was before the stroke. The
+// scattering types are left as they are.
 export function stampBrush(stroke, x, y, size = stroke.size, strength = stroke.opacity) {
   const type = stroke.type;
+  const perfect = stroke.pixelPerfect && Math.round(size) <= 1 && type !== 'spray' && type !== 'jiggle';
+  // Only a pixel this stamp paints first may be put back, so a stroke that
+  // crosses itself keeps the line it crosses.
+  const fresh = perfect && inBounds(stroke, x, y) && !stroke.coverage[y * stroke.width + x];
   if (type === 'dither') stampDither(stroke, x, y, size, strength);
   else if (type === 'spray') stampSpray(stroke, x, y, size, strength);
   else if (type === 'jiggle') stampJiggle(stroke, x, y, size, strength);
   else if (type === 'hatch') stampHatch(stroke, x, y, size, strength);
   else if (type === 'noise' && !stroke.erase) stampNoise(stroke, x, y, size, strength);
   else stamp(stroke, x, y, size, strength);
+  if (perfect) pixelPerfectStep(stroke, x, y, fresh);
+  else stroke.trail = [];
+}
+
+function pixelPerfectStep(stroke, x, y, fresh) {
+  const trail = stroke.trail, last = trail.at(-1);
+  if (last && last[0] === x && last[1] === y) return;
+  trail.push([x, y, fresh]);
+  if (trail.length > 3) trail.shift();
+  if (trail.length < 3) return;
+  const [a, b, c] = trail;
+  // a and c touch diagonally and b shares a row with one and a column with
+  // the other: b is the corner of the L.
+  const corner = Math.abs(a[0] - c[0]) === 1 && Math.abs(a[1] - c[1]) === 1
+    && ((b[0] === a[0] && b[1] === c[1]) || (b[1] === a[1] && b[0] === c[0]));
+  if (!corner || !b[2]) return;
+  restorePixel(stroke, b[0], b[1]);
+  trail.splice(1, 1);
 }
 
 // The asset editor's sprayStamp: a scatter of single pixels in a square of
@@ -507,10 +600,10 @@ export function stampBlur(stroke, x, y, size = stroke.size, strength = stroke.op
   for (let index = 0; index < cells.length; index += 2) {
     const px = x + cells[index], py = y + cells[index + 1];
     if (!inBounds(stroke, px, py)) continue;
-    coverWith(stroke, px, py, strength, (offset, weighted) => {
+    eachMirror(stroke, px, py, (tx, ty) => coverWith(stroke, tx, ty, strength, (offset, weighted) => {
       const here = pixelAt({format, data: stroke.base}, offset);
-      return mixPixels(format, here, blurredPixel(format, stroke.base, width, height, px, py), weighted);
-    });
+      return mixPixels(format, here, blurredPixel(format, stroke.base, width, height, tx, ty), weighted);
+    }));
   }
 }
 
@@ -537,10 +630,19 @@ export function stampDisplace(stroke, x, y, size = stroke.size, strength = strok
     const falloff = Math.max(0, 1 - distances[index / 2]);
     const shiftX = Math.round(motion.dx * maxShift * falloff * amount), shiftY = Math.round(motion.dy * maxShift * falloff * amount);
     if (!shiftX && !shiftY) continue;
-    const sx = px - shiftX, sy = py - shiftY;
-    if (!inBounds(stroke, sx, sy)) continue;
-    // Claimed by the size of the shift, so a stamp nearer the centre wins.
-    coverWith(stroke, px, py, falloff * strength, () => pixelAt({format, data: stroke.base}, sy * width + sx));
+    // A mirror image pulls from the mirrored direction.
+    eachMirror(stroke, px, py, (tx, ty, mx, my) => {
+      const sx = tx - mx * shiftX, sy = ty - my * shiftY;
+      if (!inBounds(stroke, sx, sy)) return;
+      // Claimed by the size of the shift, so a stamp nearer the centre wins.
+      // Under lock transparency the pulled pixel goes over the one here by
+      // its own alpha (source-atop), so a transparent one changes nothing:
+      // its colour channels are hidden, often black.
+      coverWith(stroke, tx, ty, falloff * strength, offset => {
+        const pulled = pixelAt({format, data: stroke.base}, sy * width + sx);
+        return stroke.lock ? blend(format, pixelAt({format, data: stroke.base}, offset), pulled, 1, false, true) : pulled;
+      });
+    });
   }
 }
 
@@ -655,13 +757,113 @@ export function findEdges(s, fx, fy, radius, threshold = 0.3) {
   return {x, y};
 }
 
-// A filled rectangle between two corners, both included. Like the asset
-// editor's drawSquare it ignores the brush size.
-export function strokeRect(stroke, from, to) {
-  const x0 = clamp(Math.min(from.x, to.x), 0, stroke.width - 1), x1 = clamp(Math.max(from.x, to.x), 0, stroke.width - 1);
-  const y0 = clamp(Math.min(from.y, to.y), 0, stroke.height - 1), y1 = clamp(Math.max(from.y, to.y), 0, stroke.height - 1);
-  if (Math.max(from.x, to.x) < 0 || Math.min(from.x, to.x) >= stroke.width || Math.max(from.y, to.y) < 0 || Math.min(from.y, to.y) >= stroke.height) return;
-  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) coverPixel(stroke, x, y, stroke.opacity);
+// Shapes ------------------------------------------------------------------------
+
+// The box a shape tool draws in for a drag from `from` to `to`, as {from, to}
+// with both corners included. `constrain` makes it square, as large as the
+// longer side of the drag; `fromCentre` makes `from` its centre, so the box
+// reaches as far on the other side.
+export function shapeBox(from, to, {constrain = false, fromCentre = false} = {}) {
+  let dx = to.x - from.x, dy = to.y - from.y;
+  if (constrain) {
+    const side = Math.max(Math.abs(dx), Math.abs(dy));
+    dx = dx < 0 ? -side : side;dy = dy < 0 ? -side : side;
+  }
+  if (fromCentre) return {from: {x: from.x - dx, y: from.y - dy}, to: {x: from.x + dx, y: from.y + dy}};
+  return {from: {x: from.x, y: from.y}, to: {x: from.x + dx, y: from.y + dy}};
+}
+
+const sizeOf = stroke => clamp(Math.round(stroke.size) || 1, MIN_BRUSH, MAX_BRUSH);
+
+// A rectangle between two corners, both included. Filled, like the asset
+// editor's drawSquare, it ignores the brush size; with `outline` it is a
+// border as wide as the brush size inside the box.
+export function strokeRect(stroke, from, to, {outline = false} = {}) {
+  const bx0 = Math.min(from.x, to.x), bx1 = Math.max(from.x, to.x), by0 = Math.min(from.y, to.y), by1 = Math.max(from.y, to.y);
+  if (bx1 < 0 || bx0 >= stroke.width || by1 < 0 || by0 >= stroke.height) return;
+  const x0 = Math.max(0, bx0), x1 = Math.min(stroke.width - 1, bx1), y0 = Math.max(0, by0), y1 = Math.min(stroke.height - 1, by1);
+  const border = outline ? sizeOf(stroke) : Infinity;
+  for (let y = y0; y <= y1; y++) {
+    const edgeRow = y - by0 < border || by1 - y < border;
+    for (let x = x0; x <= x1; x++) {
+      if (edgeRow || x - bx0 < border || bx1 - x < border) coverPixel(stroke, x, y, stroke.opacity);
+    }
+  }
+}
+
+// The cells of the midpoint ellipse in the box from (x0, y0) to (x1, y1),
+// both included, as [[x, y], ...] with possible repeats. This is Zingl's
+// form of the algorithm for a box, which draws even sizes, whose centre lies
+// between pixels, as symmetrically as odd ones.
+export function ellipsePoints(x0, y0, x1, y1) {
+  if (x0 > x1) [x0, x1] = [x1, x0];
+  if (y0 > y1) [y0, y1] = [y1, y0];
+  const points = [], a = x1 - x0, b = y1 - y0, odd = b & 1;
+  let dx = 4 * (1 - a) * b * b, dy = 4 * (odd + 1) * a * a, err = dx + dy + odd * a * a;
+  const a8 = 8 * a * a, b8 = 8 * b * b;
+  y0 += (b + 1) >> 1;y1 = y0 - odd;
+  do {
+    points.push([x1, y0], [x0, y0], [x0, y1], [x1, y1]);
+    const e2 = 2 * err;
+    if (e2 <= dy) { y0++;y1--;err += dy += a8; }
+    if (e2 >= dx || 2 * err > dy) { x0++;x1--;err += dx += b8; }
+  } while (x0 <= x1);
+  // A flat ellipse stops before its tips; finish them.
+  while (y0 - y1 <= b) {
+    points.push([x0 - 1, y0], [x1 + 1, y0++], [x0 - 1, y1], [x1 + 1, y1--]);
+  }
+  return points;
+}
+
+// Per row of the ellipse in a box, the first and last cell: a Map from y to
+// [x0, x1]. The rows of a filled ellipse.
+function ellipseRows(x0, y0, x1, y1) {
+  const rows = new Map();
+  for (const [x, y] of ellipsePoints(x0, y0, x1, y1)) {
+    const row = rows.get(y);
+    if (!row) rows.set(y, [x, x]);
+    else { if (x < row[0]) row[0] = x;if (x > row[1]) row[1] = x; }
+  }
+  return rows;
+}
+
+// A midpoint ellipse in the box between two corners, both included: filled,
+// or an outline. An outline of size 1 is the plain midpoint ellipse; a wider
+// brush makes a band that wide inside the box: the pixels of the filled
+// ellipse that lie within the brush size of its edge, that is, nearer than
+// size + 0.5 (between centres) to a pixel outside it. An ellipse shrunk by
+// the size on every side would leave the band thinner near the ends of a
+// long axis.
+export function strokeEllipse(stroke, from, to, {filled = false} = {}) {
+  const bx0 = Math.min(from.x, to.x), bx1 = Math.max(from.x, to.x), by0 = Math.min(from.y, to.y), by1 = Math.max(from.y, to.y);
+  const paint = (x, y) => { if (inBounds(stroke, x, y)) coverPixel(stroke, x, y, stroke.opacity); };
+  const border = sizeOf(stroke);
+  if (!filled && border === 1) {
+    for (const [x, y] of ellipsePoints(bx0, by0, bx1, by1)) paint(x, y);
+    return;
+  }
+  const rows = ellipseRows(bx0, by0, bx1, by1);
+  // reach[dy + border]: how far along a row `dy` away a pixel reaches the
+  // outside, the largest dx with dx² + dy² < (border + 0.5)².
+  const reach = Array.from({length: 2 * border + 1}, (_, index) => Math.floor(Math.sqrt(border * border + border - (index - border) ** 2)));
+  for (const [y, [start, end]] of rows) {
+    if (y < 0 || y >= stroke.height) continue;
+    // The ellipse is convex, so the hole of a row is one run: the cells
+    // farther than the reach from the ends of every row near it. A row
+    // beyond the box is all outside, and leaves no hole.
+    let first = Infinity, last = -Infinity;
+    if (!filled) {
+      first = -Infinity;last = Infinity;
+      for (let dy = -border; dy <= border; dy++) {
+        const row = rows.get(y + dy), dx = reach[dy + border];
+        if (!row) { first = Infinity;break; }
+        first = Math.max(first, row[0] + dx);last = Math.min(last, row[1] - dx);
+      }
+    }
+    for (let x = Math.max(0, start); x <= Math.min(stroke.width - 1, end); x++) {
+      if (x < first || x > last) paint(x, y);
+    }
+  }
 }
 
 // The asset editor's drawGradient: every pixel of the frame is painted with
@@ -682,36 +884,108 @@ export function inside(s, x, y) {
   return Number.isInteger(x) && Number.isInteger(y) && x >= 0 && y >= 0 && x < s.width && y < s.height;
 }
 
-// Flood fill from (x, y) over the 4-connected pixels whose stored bytes equal
-// the start pixel exactly. Every matched pixel gets the same result, painted
-// or erased with `opacity` like a stroke. Returns the number of pixels
-// changed.
-export function floodFill(s, x, y, {colour = [0, 0, 0, 255], erase = false, opacity = 1} = {}) {
-  if (!inside(s, x, y)) return 0;
-  const n = CHANNELS[s.format], data = s.data, width = s.width, height = s.height;
-  const start = y * width + x;
-  const target = data.slice(start * n, start * n + n);
-  const fill = new Uint8Array(n);
-  compose(s.format, target, 0, fill, 0, normalizeColour(s.format, colour), clamp(opacity, 0, 1), erase);
-  if (fill.every((value, channel) => value === target[channel])) return 0;
-  const matches = index => {
-    for (let channel = 0; channel < n; channel++) if (data[index * n + channel] !== target[channel]) return false;
-    return true;
-  };
-  const stack = [start];
-  let changed = 0;
+// How far apart two colours are for the wand, fill and replace colour: the
+// largest difference of the channels the format stores, alpha included, as
+// 0..255. Two fully transparent colours are the same colour, whatever their
+// hidden channels hold (the eraser keeps them).
+export function colourDistance(format, a, b) {
+  const p = packColour(format, normalizeColour(format, a)), q = packColour(format, normalizeColour(format, b));
+  if (p.length > 1 && p.at(-1) === 0 && q.at(-1) === 0) return 0;
+  let distance = 0;
+  for (let channel = 0; channel < p.length; channel++) distance = Math.max(distance, Math.abs(p[channel] - q[channel]));
+  return distance;
+}
+
+// Whether the pixel at `index` lies within `tolerance` of the packed colour
+// `target`, as colourDistance measures it.
+function near(data, index, n, target, tolerance) {
+  if (n > 1 && data[index * n + n - 1] === 0 && target[n - 1] === 0) return true;
+  for (let channel = 0; channel < n; channel++) if (Math.abs(data[index * n + channel] - target[channel]) > tolerance) return false;
+  return true;
+}
+
+// The magic wand: a mask of the pixels within `tolerance` (see
+// colourDistance) of the pixel at (x, y). With `contiguous` only those
+// reached from it through 4-connected matching pixels, else every matching
+// pixel of the frame. `within`, a mask, limits the region; a start outside
+// it, or outside the frame, gives an empty mask.
+export function wandMask(s, x, y, {tolerance = 0, contiguous = true, within = null} = {}) {
+  const {width, height, data} = s, n = CHANNELS[s.format], mask = createMask(width, height);
+  if (!inside(s, x, y) || (within && !within[y * width + x])) return mask;
+  const start = y * width + x, target = data.slice(start * n, start * n + n);
+  tolerance = clamp(Math.round(tolerance) || 0, 0, 255);
+  const matches = index => (!within || within[index]) && near(data, index, n, target, tolerance);
+  if (!contiguous) {
+    for (let index = 0; index < width * height; index++) if (matches(index)) mask[index] = 1;
+    return mask;
+  }
+  // Each pixel is queued at most once, so the walk ends whatever matches.
+  const queued = createMask(width, height), stack = [start];
+  queued[start] = 1;
+  const visit = index => { if (!queued[index]) { queued[index] = 1;stack.push(index); } };
   while (stack.length) {
     const index = stack.pop();
     if (!matches(index)) continue;
-    data.set(fill, index * n);
-    changed++;
+    mask[index] = 1;
     const cx = index % width, cy = (index - cx) / width;
-    if (cx > 0) stack.push(index - 1);
-    if (cx < width - 1) stack.push(index + 1);
-    if (cy > 0) stack.push(index - width);
-    if (cy < height - 1) stack.push(index + width);
+    if (cx > 0) visit(index - 1);
+    if (cx < width - 1) visit(index + 1);
+    if (cy > 0) visit(index - width);
+    if (cy < height - 1) visit(index + width);
+  }
+  return mask;
+}
+
+// Fill from (x, y): the pixels the wand would select with `tolerance` and
+// `contiguous`, inside `mask` when there is one, are painted or erased with
+// `opacity` like a stroke, each against its own value. `lockAlpha` keeps
+// alpha and leaves transparent pixels alone. Returns the number of pixels
+// changed.
+export function floodFill(s, x, y, {colour = [0, 0, 0, 255], erase = false, opacity = 1, tolerance = 0, contiguous = true, mask = null,
+  lockAlpha = false} = {}) {
+  if (!inside(s, x, y)) return 0;
+  const region = wandMask(s, x, y, {tolerance, contiguous, within: mask});
+  const n = CHANNELS[s.format], data = s.data, paint = normalizeColour(s.format, colour), strength = clamp(opacity, 0, 1);
+  const lock = lockAlpha && s.format !== 'field', before = new Uint8Array(n);
+  let changed = 0;
+  for (let index = 0; index < region.length; index++) {
+    if (!region[index] || (lock && data[index * n + n - 1] === 0)) continue;
+    before.set(data.subarray(index * n, index * n + n));
+    compose(s.format, before, 0, data, index * n, paint, strength, erase, lock);
+    for (let channel = 0; channel < n; channel++) if (data[index * n + channel] !== before[channel]) { changed++;break; }
   }
   return changed;
+}
+
+// Replace colour: every pixel within `tolerance` of `from` (see
+// colourDistance), inside `mask` when there is one, becomes `to`. With
+// `lockAlpha` only the colour changes and transparent pixels are left alone.
+// Returns the number of pixels changed.
+export function replaceColour(s, from, to, {tolerance = 0, mask = null, lockAlpha = false} = {}) {
+  const n = CHANNELS[s.format], data = s.data, target = packColour(s.format, normalizeColour(s.format, from));
+  const paint = packColour(s.format, normalizeColour(s.format, to)), lock = lockAlpha && s.format !== 'field';
+  tolerance = clamp(Math.round(tolerance) || 0, 0, 255);
+  let changed = 0;
+  for (let index = 0; index < s.width * s.height; index++) {
+    if ((mask && !mask[index]) || !near(data, index, n, target, tolerance)) continue;
+    if (lock && data[index * n + n - 1] === 0) continue;
+    let differs = false;
+    for (let channel = 0; channel < (lock ? n - 1 : n); channel++) {
+      if (data[index * n + channel] !== paint[channel]) { data[index * n + channel] = paint[channel];differs = true; }
+    }
+    if (differs) changed++;
+  }
+  return changed;
+}
+
+export const REPLACE_SCOPES = ['drawing', 'edge', 'all'];
+
+// The drawings Replace colour changes, each once: the active drawing, the
+// drawings the edge shows (`edgeIds`, in order of appearance) or every
+// drawing (`allIds`). Empty cels (null) are skipped.
+export function replaceTargets(scope, activeId, edgeIds = [], allIds = []) {
+  const ids = scope === 'all' ? allIds : scope === 'edge' ? edgeIds : [activeId];
+  return [...new Set(ids)].filter(id => id !== null && id !== undefined);
 }
 
 // The colour of one pixel, or null outside the surface.
@@ -719,11 +993,126 @@ export function pick(s, x, y) {
   return inside(s, x, y) ? pixelAt(s, y * s.width + x) : null;
 }
 
-// Selections ------------------------------------------------------------------
+// Selection masks -------------------------------------------------------------
 //
-// A selection is a rectangle {x, y, w, h} inside the surface. A clip is a
-// surface of its own, so it can be pasted into any frame of any edge, and
-// into an animation of another format.
+// A selection is a mask: a Uint8Array of width × height bytes, 1 where a
+// pixel is selected and 0 where it is not. Everything that reads a mask takes
+// any non-zero byte as selected, and a null mask as no selection, which
+// leaves every pixel free to change.
+
+export const SELECTION_MODES = ['replace', 'add', 'subtract'];
+
+// An empty mask, or with `all` a mask selecting the whole frame (Select all;
+// None is the empty one).
+export function createMask(width, height, all = false) {
+  const mask = new Uint8Array(width * height);
+  if (all) mask.fill(1);
+  return mask;
+}
+
+// The rectangle {x, y, w, h} as a mask, clipped to the frame.
+export function rectMask(width, height, rect) {
+  const mask = createMask(width, height), r = clipRect({width, height}, rect);
+  if (r) for (let y = r.y; y < r.y + r.h; y++) mask.fill(1, y * width + r.x, y * width + r.x + r.w);
+  return mask;
+}
+
+export function invertMask(mask) {
+  return mask.map(value => value ? 0 : 1);
+}
+
+// A new selection `next` combined with the `current` one (null when there is
+// none) by a selection mode: replace, add or subtract.
+export function combineMasks(current, next, mode = 'replace') {
+  if (mode === 'add' && current) return current.map((value, index) => value || next[index] ? 1 : 0);
+  if (mode === 'subtract') return current ? current.map((value, index) => value && !next[index] ? 1 : 0) : new Uint8Array(next.length);
+  return next.map(value => value ? 1 : 0);
+}
+
+// The smallest rectangle {x, y, w, h} holding every selected pixel, or null
+// when nothing is selected.
+export function maskBounds(mask, width) {
+  let x0 = width, y0 = Infinity, x1 = -1, y1 = -1;
+  for (let index = 0; index < mask.length; index++) {
+    if (!mask[index]) continue;
+    const x = index % width, y = (index - x) / width;
+    if (x < x0) x0 = x;
+    if (x > x1) x1 = x;
+    if (y < y0) y0 = y;
+    y1 = y;
+  }
+  return x1 < 0 ? null : {x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1};
+}
+
+// The lasso: the pixels whose centres lie inside the closed path `points`
+// ([{x, y}], closed from the last point back to the first) by the even-odd
+// rule. Points are in canvas units, where pixel (x, y) covers x..x+1 and
+// y..y+1, so its centre is (x + 0.5, y + 0.5).
+export function lassoMask(width, height, points) {
+  const mask = createMask(width, height);
+  if (!points || points.length < 3) return mask;
+  const crossings = [];
+  for (let y = 0; y < height; y++) {
+    const cy = y + 0.5;
+    crossings.length = 0;
+    for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+      const a = points[j], b = points[i];
+      if ((a.y <= cy) !== (b.y <= cy)) crossings.push(a.x + (cy - a.y) * (b.x - a.x) / (b.y - a.y));
+    }
+    crossings.sort((p, q) => p - q);
+    // A centre is inside between an odd crossing and the next one:
+    // crossings[k] <= x + 0.5 < crossings[k + 1].
+    for (let k = 0; k + 1 < crossings.length; k += 2) {
+      const from = Math.max(0, Math.ceil(crossings[k] - 0.5)), to = Math.min(width, Math.ceil(crossings[k + 1] - 0.5));
+      if (to > from) mask.fill(1, y * width + from, y * width + to);
+    }
+  }
+  return mask;
+}
+
+// One tap of the polygon lasso. A tap within `closeDistance` of the first
+// point closes the polygon once it has three points; a tap that close to the
+// last point adds nothing, so a double tap does not leave a zero-length side.
+// Returns {points, closed}; `points` is a new array when one was added.
+export function addPolygonPoint(points, point, closeDistance = 0) {
+  const first = points[0], last = points.at(-1);
+  const close = (p, q) => Math.hypot(p.x - q.x, p.y - q.y) <= closeDistance;
+  if (points.length >= 3 && close(point, first)) return {points, closed: true};
+  if (last && close(point, last)) return {points, closed: false};
+  return {points: [...points, {x: point.x, y: point.y}], closed: false};
+}
+
+// The outline of a selection, for marching ants: the pixel edges between a
+// selected and an unselected pixel (or the frame's border), joined into
+// straight runs, as [x0, y0, x1, y1] in canvas units.
+export function maskOutline(mask, width, height) {
+  const at = (x, y) => x >= 0 && y >= 0 && x < width && y < height && Boolean(mask[y * width + x]);
+  const segments = [];
+  for (let y = 0; y <= height; y++) {
+    let start = -1;
+    for (let x = 0; x <= width; x++) {
+      const edge = x < width && at(x, y - 1) !== at(x, y);
+      if (edge && start < 0) start = x;
+      if (!edge && start >= 0) { segments.push([start, y, x, y]);start = -1; }
+    }
+  }
+  for (let x = 0; x <= width; x++) {
+    let start = -1;
+    for (let y = 0; y <= height; y++) {
+      const edge = y < height && at(x - 1, y) !== at(x, y);
+      if (edge && start < 0) start = y;
+      if (!edge && start >= 0) { segments.push([x, start, x, y]);start = -1; }
+    }
+  }
+  return segments;
+}
+
+// Rectangles and clips -----------------------------------------------------------
+//
+// A rectangle {x, y, w, h} lies inside the surface. A clip is a surface of
+// its own, so it can be pasted into any frame of any edge, and into an
+// animation of another format. A clip copied through a mask carries its own
+// `mask` (clip width × height) of the pixels that belong to it.
 
 // The rectangle spanned by two cells, both included, clipped to the surface.
 // Null when it lies entirely outside.
@@ -776,9 +1165,11 @@ function clipColour(clip, index, format) {
 // Pastes `clip` with its top-left corner at (x, y). In Matte and Image the
 // clip is laid over the frame with source-over, so its transparent pixels
 // leave the frame as it is, as in the asset editor. A Field has no
-// transparency, so the clip replaces the pixels under it. Returns the pasted
-// rectangle clipped to the surface, or null.
-export function paste(s, clip, x, y) {
+// transparency, so the clip replaces the pixels under it. Pixels left out of
+// the clip's own mask are skipped, and with `mask` only selected pixels of
+// the frame change. Returns the pasted rectangle clipped to the surface, or
+// null.
+export function paste(s, clip, x, y, mask = null) {
   const n = CHANNELS[s.format], one = new Uint8Array(n);
   for (let row = 0; row < clip.height; row++) {
     const ty = y + row;
@@ -786,6 +1177,7 @@ export function paste(s, clip, x, y) {
     for (let column = 0; column < clip.width; column++) {
       const tx = x + column;
       if (tx < 0 || tx >= s.width) continue;
+      if ((clip.mask && !clip.mask[row * clip.width + column]) || (mask && !mask[ty * s.width + tx])) continue;
       const colour = normalizeColour(s.format, clipColour(clip, row * clip.width + column, s.format));
       const index = (ty * s.width + tx) * n;
       if (s.format === 'field') { s.data[index] = colour[0];continue; }
@@ -805,6 +1197,58 @@ export function moveRect(s, rect, dx, dy) {
   clearRect(s, rect);
   const r = clipRect(s, rect);
   return paste(s, clip, r.x + dx, r.y + dy);
+}
+
+// Copy through a selection mask: a clip as large as the mask's bounds, with
+// the unselected pixels cleared and left out of the clip's own mask. Null
+// when nothing is selected.
+export function copyMasked(s, mask) {
+  const r = maskBounds(mask, s.width);
+  if (!r) return null;
+  const clip = copyRect(s, r), n = CHANNELS[s.format];
+  clip.mask = new Uint8Array(r.w * r.h);
+  for (let row = 0; row < r.h; row++) {
+    for (let column = 0; column < r.w; column++) {
+      const index = row * r.w + column;
+      if (mask[(r.y + row) * s.width + r.x + column]) clip.mask[index] = 1;
+      else clip.data.fill(0, index * n, index * n + n);
+    }
+  }
+  return clip;
+}
+
+// Clears the selected pixels to transparent, or to 0 in a Field. Cut is
+// copyMasked then clearMasked.
+export function clearMasked(s, mask) {
+  const n = CHANNELS[s.format];
+  for (let index = 0; index < s.width * s.height; index++) if (mask[index]) s.data.fill(0, index * n, index * n + n);
+}
+
+// The frame-sized mask of the pixels a clip covers when pasted at (x, y):
+// its own mask, or its whole rectangle, clipped to the frame.
+export function pastedMask(width, height, clip, x, y) {
+  const mask = createMask(width, height);
+  for (let row = 0; row < clip.height; row++) {
+    const ty = y + row;
+    if (ty < 0 || ty >= height) continue;
+    for (let column = 0; column < clip.width; column++) {
+      const tx = x + column;
+      if (tx >= 0 && tx < width && (!clip.mask || clip.mask[row * clip.width + column])) mask[ty * width + tx] = 1;
+    }
+  }
+  return mask;
+}
+
+// moveRect for a selection mask. Returns the moved mask, or null when nothing
+// was selected or the pixels left the frame entirely.
+export function moveMasked(s, mask, dx, dy) {
+  const clip = copyMasked(s, mask);
+  if (!clip) return null;
+  const r = maskBounds(mask, s.width);
+  clearMasked(s, mask);
+  paste(s, clip, r.x + dx, r.y + dy);
+  const moved = pastedMask(s.width, s.height, clip, r.x + dx, r.y + dy);
+  return maskBounds(moved, s.width) ? moved : null;
 }
 
 // Whole-frame transforms ------------------------------------------------------
@@ -867,14 +1311,19 @@ export const TWEEN_MODES = ['dissolve', 'blend'];
 // hash, so a pixel flips from a to b exactly once across the frames in
 // between. 'blend' mixes every channel, premultiplied in Matte and Image, so
 // a pixel that is empty in one frame fades in or out with the other's colour.
-export function tweenFrame(format, a, b, t, mode = 'dissolve', out = a.slice()) {
+// With `mask` only selected pixels are tweened and the rest of `out` is left
+// as it is, so a caller tweening part of a frame passes that frame as `out`.
+export function tweenFrame(format, a, b, t, mode = 'dissolve', out = a.slice(), mask = null) {
   const n = CHANNELS[format], count = a.length / n;
   if (mode === 'blend') {
     const sa = {format, data: a}, sb = {format, data: b};
-    for (let index = 0; index < count; index++) setPixel({format, data: out}, index, mixPixels(format, pixelAt(sa, index), pixelAt(sb, index), t));
+    for (let index = 0; index < count; index++) {
+      if (!mask || mask[index]) setPixel({format, data: out}, index, mixPixels(format, pixelAt(sa, index), pixelAt(sb, index), t));
+    }
     return out;
   }
   for (let index = 0; index < count; index++) {
+    if (mask && !mask[index]) continue;
     const from = hash01(index) < t ? b : a;
     for (let channel = 0; channel < n; channel++) out[index * n + channel] = from[index * n + channel];
   }
@@ -948,16 +1397,24 @@ export function checksum(data) {
   return hash >>> 0;
 }
 
-// Lays a tinted ghost of the frame over `out` (RGBA, source-over), for onion
-// skins. Each pixel takes the tint with the pixel's alpha times `strength`. A
-// Field has no alpha, so its value is used: 0 leaves no ghost.
-export function addGhost(out, s, tint, strength) {
-  const d = s.data, count = s.width * s.height, n = CHANNELS[s.format];
+// Lays a ghost of the frame over `out` (RGBA, source-over), for onion skins.
+// Each pixel covers with its alpha times `strength`, in the tint (mode
+// 'tinted') or in its own colour (mode 'true'). A Field has no alpha, so its
+// value is the coverage: 0 leaves no ghost, and in its own colour it is
+// white, which over black gives the value times `strength`.
+export const GHOST_MODES = ['tinted', 'true'];
+export function addGhost(out, s, tint, strength, mode = 'tinted') {
+  const d = s.data, count = s.width * s.height, n = CHANNELS[s.format], own = mode === 'true', colour = [...tint];
   for (let index = 0, o = 0; index < count; index++, o += 4) {
     const coverage = (s.format === 'field' ? d[index] : d[index * n + n - 1]) / 255 * strength;
     if (coverage <= 0) continue;
+    if (own) {
+      if (s.format === 'field') colour.fill(255);
+      else if (s.format === 'matte') colour.fill(d[index * 2]);
+      else { colour[0] = d[index * 4];colour[1] = d[index * 4 + 1];colour[2] = d[index * 4 + 2]; }
+    }
     const da = out[o + 3] / 255, oa = coverage + da * (1 - coverage), keep = da * (1 - coverage);
-    for (let channel = 0; channel < 3; channel++) out[o + channel] = (tint[channel] * coverage + out[o + channel] * keep) / oa;
+    for (let channel = 0; channel < 3; channel++) out[o + channel] = (colour[channel] * coverage + out[o + channel] * keep) / oa;
     out[o + 3] = oa * 255;
   }
   return out;

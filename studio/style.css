@@ -81,6 +81,8 @@ main { padding: 0 24px 16px; height: calc(100vh - 72px); display: flex; flex-dir
 .port-type { color: var(--text); }
 .port-type:not(.output)::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 8px; vertical-align: middle; background: var(--track-color,var(--muted)); }
 .port-type.output { margin-left: auto; color: var(--muted); }
+.port-type.provides { color: var(--muted); }
+.port-type.provides::before { content: none; }
 .editor-ports[hidden], .editor-footer[hidden], .terminal-host[hidden] { display: none; }
 #terminals { position: relative; flex: 1; min-height: 55px; background: var(--bg); }
 .terminal-host { position: absolute; inset: 16px 12px 4px; }
@@ -266,6 +268,8 @@ details[open]>summary { margin-bottom: 8px; }
 #inspector .input-row { grid-template-columns: minmax(80px,1fr) 6px minmax(100px,1.2fr) auto; }
 #inspector .input-label { white-space: normal; font: 11px Futura, "Avenir Next", sans-serif; }
 .field-error { color: var(--error-text); font-size: 11px; line-height: 1.5; margin: 4px 0 8px; }
+/* Clip errors from the timeline check put each missing or mismatched name on its own line. */
+.field-error.clip-problem { white-space: pre-line; }
 #inspector [aria-invalid="true"] { border-color: var(--syntax-keyword); }
 #inspector :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 #inspector [hidden], #new-custom-label[hidden] { display: none !important; }
@@ -282,6 +286,8 @@ dialog h2 { font-size: 18px; font-weight: 400; margin-top: 0; }
 dialog p { font-size: 12px; color: var(--muted); }
 dialog label { margin: 16px 0; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }
+#export-dialog progress { width: 100%; accent-color: var(--accent); }
+#export-path { overflow-wrap: anywhere; font-family: var(--mono); }
 dialog dl { display: grid; grid-template-columns: 150px 1fr; font-size: 11px; gap: 8px; }
 dialog dt { font-family: var(--mono); color: var(--syntax-keyword); }
 dialog dd { margin: 0; color: var(--muted); }

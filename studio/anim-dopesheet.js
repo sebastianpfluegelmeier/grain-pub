@@ -1,0 +1,661 @@
+// The dope sheet of the animation editor (docs/animation-suite.md 6.1 and
+// 6.2): a row per layer, top layer first, each run of equal cels one block,
+// a ruler that scrubs, the selection of rows × steps, the exposure handle,
+// and the input of 6.2 for the mouse, the Pencil and fingers. The timeline
+// part (anim-timeline.js) mounts it under its bar and keeps playback, the
+// onion skin, copy and paste and the menus. Every edit is an anim-cels.js
+// edit recorded with session.edit, so undo and redo work.
+//
+// The sheet has touch-action: none and scrolls itself for a finger, without
+// momentum, so the Pencil and the mouse edit cells while fingers scroll. It
+// keeps no scrollbars, so Compact stays as tall as 6.1 says.
+
+import {edgeById, graphOfEdge, layerById, defaultLayerId} from './anim-model.js';
+import {MAX_EDGE_FRAMES} from './anim-format.js';
+import {celRuns, drawingUses, runAt, holdBy, moveSteps, deleteSteps} from './anim-cels.js';
+import {surface, toRGBA, shrinkRGBA, checksum} from './anim-paint.js';
+import {icon} from './icons.js';
+
+// The sizes of 6.1 in px, for a fine and a coarse pointer. `zoom` limits the
+// cell width, `compact` is the height of Compact (bar, ruler and one row),
+// `full` the default height cap of Full and `drawing` the least height the
+// drawing row keeps.
+export const SHEET_SIZES = {
+  fine: {bar: 32, ruler: 20, row: 28, lane: 16, header: 168, cell: 20, zoom: [10, 64], handle: 10, key: 6, compact: 80, full: 200, drawing: 160},
+  coarse: {bar: 44, ruler: 28, row: 44, lane: 28, header: 132, cell: 32, zoom: [20, 96], handle: 28, key: 16, compact: 116, full: 240, drawing: 200},
+};
+export const MIN_FULL_HEIGHT = 120;
+// The user's choice of Compact ('true') or Full ('false'); without one the
+// mode follows the screen (defaultCompact).
+export const COMPACT_KEY = 'studio-anim-dopesheet-compact';
+// A long press holds still this long, within HOLD_SLOP px.
+export const TOUCH_HOLD_MS = 350;
+export const HOLD_SLOP = 10;
+export const DOUBLE_TAP_MS = 300;
+// Multi-finger taps (6.11): every finger lands within TAP_LAND_MS and lifts
+// within TAP_LIFT_MS of the first one, none moving more than HOLD_SLOP px.
+const TAP_LAND_MS = 150, TAP_LIFT_MS = 300;
+const ZOOM_STEP = 1.25;
+// The longest side of a thumbnail's backing canvas; larger drawings are
+// scaled down when the thumbnail is drawn.
+const THUMB_PIXELS = 96;
+// Up to this many bytes of drawings in an edge, every rebuild compares each
+// thumbnail with a checksum of its drawing's pixels.
+const THUMB_CHECK_BYTES = 8 << 20;
+const KINDS = {drawing: ['pen', 'Drawing layer'], clip: ['film-strip', 'Clip layer'], live: ['play', 'Live layer'], copy: ['copy', 'Copy layer']};
+
+const text = value => String(value).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
+const media = query => Boolean(globalThis.matchMedia?.(query).matches);
+const now = () => globalThis.performance?.now() ?? Date.now();
+
+export const coarsePointer = () => media('(pointer: coarse)');
+export const sheetSizes = () => SHEET_SIZES[coarsePointer() ? 'coarse' : 'fine'];
+// Compact for a coarse pointer in landscape on a screen under 900 px tall
+// (an iPad on its side), Full otherwise (6.1).
+export const defaultCompact = () => coarsePointer() && media('(orientation: landscape)') && (globalThis.innerHeight ?? Infinity) < 900;
+
+const layerName = (graph, layer) => layer.name || `Layer ${graph.layers.indexOf(layer) + 1}`;
+function kindIcon(layer) {
+  const [name, label] = layer.kind === 'drawing' && layer.guide ? ['pen', 'Guide layer'] : KINDS[layer.kind] ?? KINDS.drawing;
+  return `<span class="anim-kind" role="img" aria-label="${label}" title="${label}">${icon(name)}</span>`;
+}
+
+// `editable()` says whether the document may change now; `playing()` whether
+// the edge plays (thumbnails then skip their checksum); `pinned()` gives the
+// set of pinned drawing ids. `onMenu({x, y})` opens the cel menu at a client
+// point, `onStop()` stops playback, `onChange()` reports a change the bar
+// shows (zoom, mode, Range) and `onError(error)` an edit the document refused.
+export function createDopeSheet({parent, session, storage = null, editable = () => true, playing = () => false, pinned = () => new Set(),
+  onMenu = () => {}, onStop = () => {}, onChange = () => {}, onError = () => {}}) {
+  parent.innerHTML = `<div class="anim-sheet" data-sheet tabindex="0" role="application" aria-roledescription="dope sheet" hidden
+    aria-label="Dope sheet. Arrow keys select steps and layers, Shift extends the selection, Alt with an arrow moves the selected steps, Delete removes them, Enter opens the cel menu."><div class="anim-sheet-grid" data-sheet-grid></div></div>`;
+  const sheet = parent.querySelector('[data-sheet]'), grid = parent.querySelector('[data-sheet-grid]');
+
+  // The cell width the user zoomed to, or null for the size of 6.1.
+  let zoom = null;
+  let compactChoice = null;
+  try { const stored = storage?.getItem(COMPACT_KEY);if (stored === 'true' || stored === 'false') compactChoice = stored === 'true'; } catch {}
+  // Range: a tap extends the selection from its anchor, as Shift does.
+  let rangeMode = false;
+  // The active layer's id, and the selection: two corners of a block of
+  // rows × steps, {edge, anchor: {layer, step}, focus: {layer, step}}.
+  let active = null, selection = null;
+  // The press in progress (one pointer), the multi-finger gesture, the last
+  // tap (for double taps) and the touches down, by pointer id.
+  let gesture = null, multi = null, lastTap = null;
+  const touches = new Map();
+  // `version` counts document changes; the rows are rebuilt when it or what
+  // they show changes, and only the marks move on other events.
+  let version = 0, built = null, followed = null, uses = null, listening = false;
+  // Thumbnails by drawing id, {data, sum, canvas}: redrawn when the pixel
+  // array is replaced (undo, redo, reload), when an edit lists the drawing
+  // or, unless the edge is very large or playing, when its checksum differs.
+  const thumbs = new Map(), dirty = new Set();
+
+  const doc = () => session.doc;
+  const frame = () => session.frame;
+  const edge = () => frame() && edgeById(doc(), frame().edge);
+  const graph = () => edge() && graphOfEdge(doc(), edge().id);
+  const compact = () => compactChoice ?? defaultCompact();
+  const cellSize = () => { const [low, high] = sheetSizes().zoom;return clamp(zoom ?? sheetSizes().cell, low, high); };
+  // Rows, top layer first; Compact shows only the active layer's.
+  const layers = () => [...(graph()?.layers ?? [])].reverse();
+  const rows = () => compact() ? [activeLayer()].filter(Boolean) : layers();
+  function activeLayer() {
+    const g = graph();
+    if (!g) return null;
+    return layerById(g, active) ?? layerById(g, defaultLayerId(g)) ?? layers()[0] ?? null;
+  }
+
+  // Selection -------------------------------------------------------------------------
+
+  function collapse() {
+    const f = frame(), layer = activeLayer()?.id ?? null;
+    selection = layer === null ? null : {edge: f.edge, anchor: {layer, step: f.index}, focus: {layer, step: f.index}};
+  }
+  // The selection always holds the current step and the active layer: when
+  // either changes elsewhere (the step buttons, playback leaving a range,
+  // undo), it collapses to that cell.
+  function normalize() {
+    const f = frame(), ids = layers().map(layer => layer.id);
+    active = activeLayer()?.id ?? null;
+    if (!selection || selection.edge !== f.edge || !ids.includes(selection.anchor.layer) || !ids.includes(selection.focus.layer)) { collapse();return; }
+    for (const corner of [selection.anchor, selection.focus]) corner.step = Math.min(corner.step, f.count - 1);
+    const box = bounds();
+    if (f.index < box.start || f.index > box.end || !box.layers.includes(active)) collapse();
+  }
+  // The selection as the layers it covers, top first, and its steps.
+  function bounds() {
+    if (!selection) return {layers: [], start: 0, end: 0};
+    const ids = layers().map(layer => layer.id), a = ids.indexOf(selection.anchor.layer), b = ids.indexOf(selection.focus.layer);
+    return {layers: ids.slice(Math.min(a, b), Math.max(a, b) + 1), start: Math.min(selection.anchor.step, selection.focus.step),
+      end: Math.max(selection.anchor.step, selection.focus.step)};
+  }
+  const inSelection = place => { const box = bounds();return box.layers.includes(place.layer) && place.step >= box.start && place.step <= box.end; };
+  const isGroup = () => { const box = bounds();return box.layers.length > 1 || box.end > box.start; };
+  // The run the exposure handle belongs to: the selection lies in one run of
+  // one drawing row.
+  function selectedRun() {
+    const box = bounds(), layer = box.layers.length === 1 ? layerById(graph(), box.layers[0]) : null;
+    if (layer?.kind !== 'drawing') return null;
+    const run = runAt(doc(), edge().id, box.start, {layer: layer.id});
+    return run.id !== null && box.end <= run.end ? {...run, layer: layer.id} : null;
+  }
+  function runAround(layerId, step) {
+    return layerById(graph(), layerId)?.kind === 'drawing' ? runAt(doc(), edge().id, step, {layer: layerId}) : {start: step, end: step, id: null};
+  }
+
+  // Makes `step` current. A new step sends a frame event, which renders;
+  // otherwise the marks are drawn here.
+  function setCurrent(step) {
+    const f = frame();
+    if (f && step !== f.index) session.selectFrame(step);
+    else render();
+  }
+  // A press on a cell: the layer becomes active and the step current. With
+  // `extend` (Range or Shift) the selection grows from its anchor instead.
+  function selectCell(layer, step, {extend = false} = {}) {
+    normalize();
+    const cell = {layer, step};
+    selection = extend && selection ? {...selection, focus: cell} : {edge: frame().edge, anchor: {...cell}, focus: cell};
+    active = layer;
+    setCurrent(step);
+  }
+  function selectRun(place) {
+    const run = runAround(place.layer, place.step);
+    selection = {edge: frame().edge, anchor: {layer: place.layer, step: run.start}, focus: {layer: place.layer, step: run.end}};
+    active = place.layer;
+    setCurrent(place.step);
+  }
+  function activate(layer) {
+    if (!layerById(graph(), layer)) return;
+    active = layer;
+    collapse();
+    render();onChange();
+  }
+  // Records an edit `make()` returns (anim-cels.js) as one undo step, and
+  // selects the steps it reports on the rows selected before. `current`
+  // names the step to make current; by default the current step stays when
+  // the result holds it and moves to the result's first step otherwise.
+  function record(make, {current} = {}) {
+    const f = frame();
+    if (!f || !editable()) return undefined;
+    onStop();
+    // An edit that copies pixels reads them while it is planned.
+    session.settle();
+    const corners = selection && {anchor: selection.anchor.layer, focus: selection.focus.layer};
+    let result;
+    try {
+      const edit = make();
+      result = session.edit(edit.change, edit);
+    } catch (error) {
+      onError(error);
+      return undefined;
+    }
+    if (result && Number.isInteger(result.start) && corners && frame()?.edge === f.edge) {
+      selection = {edge: f.edge, anchor: {layer: corners.anchor, step: result.start}, focus: {layer: corners.focus, step: result.end ?? result.start}};
+      const index = frame().index;
+      setCurrent(current ?? (index >= result.start && index <= (result.end ?? result.start) ? index : result.start));
+    }
+    return result;
+  }
+  // The exposure handle with Ripple on (6.2): k steps more or fewer for the run.
+  const resize = (run, k) => record(() => holdBy(doc(), edge().id, run.start, k, {layer: run.layer}));
+  // Picked-up cels with Ripple on move whole steps; the current step moves along.
+  function moveTo(at) {
+    const box = bounds(), offset = frame().index - box.start;
+    return record(() => moveSteps(doc(), edge().id, box.start, box.end, at), {current: at + offset});
+  }
+  // Where picked-up steps go when dropped on `step`: before it when it lies
+  // before them, after it otherwise. `at` counts in the edge without them;
+  // `gap` is the step the drop line stands before. null on the steps themselves.
+  function dropAt(step) {
+    const box = bounds(), count = box.end - box.start + 1;
+    if (step >= box.start && step <= box.end) return null;
+    return step < box.start ? {at: step, gap: step} : {at: step - count + 1, gap: step + 1};
+  }
+  const removeSelected = () => { const box = bounds();return record(() => deleteSteps(doc(), edge().id, box.start, box.end)); };
+  const nudge = by => {
+    const box = bounds(), at = box.start + by;
+    if (at < 0 || box.end + by >= edge().steps) return undefined;
+    return moveTo(at);
+  };
+
+  // Zoom ----------------------------------------------------------------------------------
+
+  function setCell(px) {
+    const [low, high] = sheetSizes().zoom;
+    zoom = clamp(px, low, high);
+    sheet.style.setProperty('--cell', cellSize() + 'px');
+  }
+  // One step of the zoom buttons, keeping the current step in view.
+  function zoomBy(direction) {
+    setCell(cellSize() * (direction > 0 ? ZOOM_STEP : 1 / ZOOM_STEP));
+    followed = null;
+    render();onChange();
+  }
+
+  // Rendering ---------------------------------------------------------------------------
+
+  function render() {
+    const e = edge();
+    sheet.hidden = !e;
+    if (!e) { if (built !== null) { grid.replaceChildren();built = null; }return; }
+    normalize();
+    const s = sheetSizes(), shown = rows();
+    for (const [name, value] of [['cell', cellSize()], ['row', s.row], ['ruler', s.ruler], ['header', s.header], ['handle', s.handle]]) sheet.style.setProperty('--' + name, value + 'px');
+    sheet.style.setProperty('--steps', String(e.steps));
+    const pins = pinned(), mode = compact();
+    const key = [version, e.id, e.steps, mode, shown.map(layer => layer.id).join(','), mode ? active : '', [...pins].join(',')].join('|');
+    if (key !== built) { build(e, shown, pins, mode);built = key; }
+    mark();
+    follow();
+  }
+  function build(e, shown, pins, mode) {
+    const d = doc(), g = graph();
+    if (uses?.version !== version || uses.doc !== d) uses = {version, doc: d, map: drawingUses(d)};
+    const numbers = [1];
+    for (let n = 5; n <= e.steps; n += 5) numbers.push(n);
+    const ruler = `<div class="anim-sheet-ruler" data-sheet-ruler aria-hidden="true">${numbers.map(n => `<span style="--s:${n - 1}">${n}</span>`).join('')}</div>`;
+    const select = `<select data-layer-select aria-label="Active layer">${layers().map(layer => `<option value="${layer.id}" ${layer.id === active ? 'selected' : ''}>${text(layerName(g, layer))}</option>`).join('')}</select>`;
+    const lines = shown.map((layer, index) => {
+      const head = mode ? select : `${kindIcon(layer)}<span class="anim-layer-name">${text(layerName(g, layer))}</span>`;
+      return `<div class="anim-sheet-header" data-sheet-header data-layer="${layer.id}" style="grid-row:${index + 2}">${head}</div>
+        <div class="anim-sheet-lane" data-sheet-lane data-layer="${layer.id}" style="grid-row:${index + 2}">${layer.kind === 'drawing' ? blocks(d, e, layer, pins) : ''}</div>`;
+    }).join('');
+    grid.innerHTML = `<div class="anim-sheet-corner"></div>${ruler}${lines}
+      <div class="anim-sheet-playhead" data-sheet-playhead></div>
+      <div class="anim-sheet-selection" data-selection-box></div>
+      <div class="anim-sheet-preview" data-sheet-preview hidden></div>
+      <div class="anim-sheet-drop" data-sheet-drop hidden></div>
+      <div class="anim-sheet-handle" data-exposure-handle hidden title="Drag to show this drawing for more or fewer steps"></div>`;
+    const check = !playing() && e.steps * (d.width * d.height * 4) <= THUMB_CHECK_BYTES;
+    for (const slot of grid.querySelectorAll('[data-thumb]')) slot.append(thumbnail(Number(slot.dataset.thumb), check));
+  }
+  // A run is a block: a thumbnail and the drawing number when it is two
+  // cells wide or more, the number alone otherwise. The number is underlined
+  // when the drawing is shown elsewhere too (celRuns' `shared`).
+  function blocks(d, e, layer, pins) {
+    return celRuns(d, e.id, {layer: layer.id, uses: uses.map}).map(run => {
+      const count = run.end - run.start + 1, place = `style="--s:${run.start};--n:${count}" data-run data-start="${run.start}" data-end="${run.end}"`;
+      const steps = count === 1 ? `step ${run.start + 1}` : `steps ${run.start + 1} to ${run.end + 1}`;
+      if (run.id === null) return `<div class="anim-run empty" ${place} title="Empty, ${steps}"></div>`;
+      const pin = pins.has(run.id);
+      const title = `Drawing ${run.number}, ${steps}${run.shared ? `, also shown at ${run.places} other place${run.places === 1 ? '' : 's'}` : ''}${pin ? ', pinned' : ''}`;
+      const thumb = count >= 2 ? `<span class="anim-run-thumb anim-checker" data-thumb="${run.id}" style="aspect-ratio:${d.width} / ${d.height}"></span>` : '';
+      return `<div class="anim-run${run.shared ? ' shared' : ''}${pin ? ' pinned' : ''}" ${place} data-id="${run.id}" title="${title}">${thumb}<span class="anim-run-number">${run.number}</span></div>`;
+    }).join('');
+  }
+  // The marks over the rows: the current step, the selection, the outlines
+  // of the selected run's drawing elsewhere, the exposure handle, and what a
+  // drag of the handle or of picked-up cels would do.
+  function mark() {
+    const f = frame(), shown = rows().map(layer => layer.id), box = bounds(), $ = selector => grid.querySelector(selector);
+    const set = (element, values) => { for (const [name, value] of Object.entries(values)) element.style.setProperty('--' + name, String(value)); };
+    set($('[data-sheet-playhead]'), {s: f.index});
+    const visible = box.layers.filter(id => shown.includes(id)), selected = $('[data-selection-box]');
+    selected.hidden = !visible.length;
+    set(selected, {s: box.start, n: box.end - box.start + 1, r: shown.indexOf(visible[0]), rn: visible.length});
+    const run = selectedRun(), g = gesture;
+    for (const block of grid.querySelectorAll('[data-run]')) {
+      const lane = block.parentElement.dataset.layer;
+      block.classList.toggle('outlined', Boolean(run) && block.dataset.id === String(run.id) && !(lane === String(run.layer) && Number(block.dataset.start) === run.start));
+    }
+    const handle = $('[data-exposure-handle]'), k = g?.kind === 'handle' ? g.k : 0;
+    handle.hidden = !run || !editable() || !shown.includes(run.layer) || g?.mode === 'pick';
+    if (run) set(handle, {e: run.end + 1 + k, r: shown.indexOf(run.layer)});
+    const preview = $('[data-sheet-preview]');
+    preview.hidden = !k;
+    if (k) set(preview, {s: run.start, n: run.end - run.start + 1 + k, r: shown.indexOf(run.layer)});
+    const drop = $('[data-sheet-drop]'), target = g?.mode === 'pick' ? g.drop : null;
+    drop.hidden = !target;
+    if (target) set(drop, {s: target.gap});
+    sheet.classList.toggle('held', Boolean(g?.held));
+  }
+  // Keeps the current step and the active row in view when they change, but
+  // not while a finger scrolls.
+  function follow() {
+    const f = frame(), key = `${f.edge}:${f.index}:${active}`;
+    if (followed === key) return;
+    if (followed?.split(':')[0] !== String(f.edge)) { sheet.scrollLeft = 0;sheet.scrollTop = 0; }
+    followed = key;
+    if (multi || gesture?.mode === 'scroll') return;
+    const s = sheetSizes(), cell = cellSize(), width = sheet.clientWidth - s.header, height = sheet.clientHeight - s.ruler;
+    if (width > 0) {
+      const left = f.index * cell;
+      if (left < sheet.scrollLeft) sheet.scrollLeft = left;
+      else if (left + cell > sheet.scrollLeft + width) sheet.scrollLeft = left + cell - width;
+    }
+    const row = rows().findIndex(layer => layer.id === active);
+    if (height > 0 && row >= 0) {
+      const top = row * s.row;
+      if (top < sheet.scrollTop) sheet.scrollTop = top;
+      else if (top + s.row > sheet.scrollTop + height) sheet.scrollTop = top + s.row - height;
+    }
+  }
+
+  function thumbnail(id, check) {
+    const d = doc(), data = d.pixels.get(id);
+    let entry = thumbs.get(id);
+    const scale = Math.min(1, THUMB_PIXELS / Math.max(d.width, d.height));
+    const w = Math.max(1, Math.round(d.width * scale)), h = Math.max(1, Math.round(d.height * scale));
+    const sum = check && data ? checksum(data) : null;
+    if (!entry || entry.data !== data || dirty.has(id) || (sum !== null && entry.sum !== sum) || entry.canvas.width !== w || entry.canvas.height !== h) {
+      const canvas = entry?.canvas ?? document.createElement('canvas');
+      canvas.width = w;canvas.height = h;
+      // A thumbnail that could not be drawn stays marked, so the next
+      // rebuild tries again instead of keeping the old picture.
+      const drawn = drawThumb(canvas, d, data);
+      entry = {data: drawn ? data : null, sum: data ? sum ?? checksum(data) : null, canvas};
+      thumbs.set(id, entry);
+      if (drawn) dirty.delete(id);
+    }
+    return entry.canvas;
+  }
+  // Returns false when the browser gave no drawing context or drawing failed.
+  function drawThumb(canvas, d, data) {
+    try {
+      const ctx = canvas.getContext?.('2d');
+      if (!data) return true;
+      if (!ctx) return false;
+      // Scaled straight into the thumbnail, with no copy between canvases.
+      const image = ctx.createImageData(canvas.width, canvas.height);
+      const rgba = toRGBA(surface(d.format, d.width, d.height, data));
+      if (canvas.width === d.width && canvas.height === d.height) image.data.set(rgba);
+      else shrinkRGBA(rgba, d.width, d.height, canvas.width, canvas.height, image.data);
+      ctx.putImageData(image, 0, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // Input (6.2) ---------------------------------------------------------------------------
+
+  // The cell under a client point. The header column and the ruler take
+  // their 6.1 sizes, as the grid lays them out from the same numbers.
+  function locate(event) {
+    const s = sheetSizes(), box = sheet.getBoundingClientRect(), shown = rows();
+    const x = event.clientX - box.left - s.header + sheet.scrollLeft, y = event.clientY - box.top - s.ruler + sheet.scrollTop;
+    const row = clamp(Math.floor(y / s.row), 0, Math.max(0, shown.length - 1));
+    return {step: clamp(Math.floor(x / cellSize()), 0, edge().steps - 1), layer: shown[row]?.id ?? null};
+  }
+  // The cel menu opens above the row under the pointer, so it leaves the cells in view.
+  function openMenu(event) {
+    const s = sheetSizes(), box = sheet.getBoundingClientRect(), shown = rows(), row = shown.findIndex(layer => layer.id === locate(event).layer);
+    onMenu({x: event.clientX, y: Math.min(event.clientY, box.top + s.ruler + Math.max(0, row) * s.row - sheet.scrollTop)});
+  }
+  function listen() {
+    if (listening) return;
+    listening = true;
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', up);
+    document.addEventListener('pointercancel', up);
+  }
+  function unlisten() {
+    if (!listening || gesture || multi || touches.size) return;
+    listening = false;
+    document.removeEventListener('pointermove', move);
+    document.removeEventListener('pointerup', up);
+    document.removeEventListener('pointercancel', up);
+  }
+
+  function down(event) {
+    if (!edge() || event.target.closest?.('select,button,input')) return;
+    const touch = event.pointerType === 'touch';
+    if (touch) {
+      touches.set(event.pointerId, {x0: event.clientX, y0: event.clientY, x: event.clientX, y: event.clientY, t0: now()});
+      listen();
+      if (touches.size > 1 || multi) { startMulti();return; }
+    } else if (event.button !== 0 || multi) return;
+    const target = event.target;
+    let next = null;
+    if (target.closest?.('[data-exposure-handle]')) next = {kind: 'handle', run: editable() ? selectedRun() : null, k: 0};
+    else if (target.closest?.('[data-sheet-ruler]')) next = {kind: 'scrub'};
+    else if (target.closest?.('[data-sheet-header]')) next = {kind: 'header', layer: Number(target.closest('[data-sheet-header]').dataset.layer)};
+    else if (target.closest?.('[data-sheet-lane]')) next = {kind: 'cell'};
+    if (!next || (next.kind === 'handle' && !next.run)) { unlisten();return; }
+    event.preventDefault();
+    // Keys work from here on; a press is no reason to show the focus ring.
+    if (!touch) sheet.focus?.({preventScroll: true, focusVisible: false});
+    gesture = {...next, pointerId: event.pointerId, touch, x0: event.clientX, y0: event.clientY, left: sheet.scrollLeft, top: sheet.scrollTop,
+      held: false, mode: null, place: locate(event), timer: null};
+    listen();
+    if (gesture.kind === 'scrub') { onStop();setCurrent(gesture.place.step); }
+    else if (gesture.kind === 'handle') onStop();
+    else if (gesture.kind === 'header' && !touch) activate(gesture.layer);
+    else if (gesture.kind === 'cell') startCell(event);
+  }
+  // A mouse or Pencil press selects at once; a finger selects when it lifts
+  // without having scrolled. A press inside a selection of several cells
+  // keeps it until the release, so a long press can pick all of it up.
+  function startCell(event) {
+    const g = gesture;
+    if (g.place.layer === null) { gesture = null;unlisten();return; }
+    g.timer = setTimeout(() => hold(g), TOUCH_HOLD_MS);
+    if (g.touch) return;
+    onStop();
+    const extend = event.shiftKey || rangeMode;
+    if (!extend && inSelection(g.place) && isGroup()) g.deferred = true;
+    else selectCell(g.place.layer, g.place.step, {extend});
+  }
+  // A long press: a release now opens the cel menu, a drag picks the
+  // selected cels up.
+  function hold(g) {
+    if (gesture !== g || g.mode) return;
+    g.held = true;g.deferred = false;
+    onStop();
+    pressCell(g.place);
+  }
+  // The cell a long press or a right-click lands on. Outside the selection
+  // it is selected; inside, the selection stays and the cell becomes the
+  // current one, so the cel menu acts where the press was.
+  function pressCell(place) {
+    if (!inSelection(place)) { selectCell(place.layer, place.step);return; }
+    active = place.layer;
+    setCurrent(place.step);
+  }
+  function move(event) {
+    const point = touches.get(event.pointerId);
+    if (point) { point.x = event.clientX;point.y = event.clientY; }
+    if (multi) { if (point) moveMulti();return; }
+    const g = gesture;
+    if (!g || event.pointerId !== g.pointerId) return;
+    const dx = event.clientX - g.x0, dy = event.clientY - g.y0, far = Math.hypot(dx, dy) > HOLD_SLOP;
+    if (g.kind === 'scrub') { setCurrent(locate(event).step);return; }
+    if (g.kind === 'handle') {
+      const k = clamp(Math.round(dx / cellSize()), g.run.start - g.run.end, MAX_EDGE_FRAMES - edge().steps);
+      if (k !== g.k) { g.k = k;mark(); }
+      return;
+    }
+    if (g.held) {
+      if (!g.mode && far && g.kind === 'cell' && editable()) g.mode = 'pick';
+      if (g.mode === 'pick') { g.drop = dropAt(locate(event).step);mark(); }
+      return;
+    }
+    if (g.touch) {
+      if (!g.mode && far) { g.mode = 'scroll';clearTimeout(g.timer); }
+      if (g.mode === 'scroll') { sheet.scrollLeft = Math.max(0, g.left - dx);sheet.scrollTop = Math.max(0, g.top - dy); }
+      return;
+    }
+    if (g.kind !== 'cell') return;
+    const place = locate(event);
+    if (!g.mode && (far || place.step !== g.place.step || place.layer !== g.place.layer)) {
+      g.mode = 'select';clearTimeout(g.timer);
+      if (g.deferred) { g.deferred = false;selectCell(g.place.layer, g.place.step); }
+    }
+    if (g.mode === 'select' && (place.step !== selection.focus.step || place.layer !== selection.focus.layer)) selectCell(place.layer, place.step, {extend: true});
+  }
+  function up(event) {
+    if (touches.has(event.pointerId)) {
+      touches.delete(event.pointerId);
+      if (multi) { liftMulti(event.type === 'pointercancel');return; }
+    }
+    const g = gesture;
+    if (!g || event.pointerId !== g.pointerId) { unlisten();return; }
+    clearTimeout(g.timer);
+    gesture = null;
+    unlisten();
+    if (event.type === 'pointercancel') { mark();return; }
+    if (g.kind === 'handle') { if (g.k) resize(g.run, g.k);else mark();return; }
+    if (g.kind === 'header') { if (g.touch && !g.mode) activate(g.layer);else mark();return; }
+    if (g.kind !== 'cell') { mark();return; }
+    if (g.mode === 'pick') { if (g.drop) moveTo(g.drop.at);else mark();return; }
+    if (g.held) { mark();openMenu(event);return; }
+    if (g.mode) { mark();return; }
+    // A tap or a click that did not drag. A second one on the same run
+    // within DOUBLE_TAP_MS selects the run.
+    const place = g.place, run = runAround(place.layer, place.step);
+    const double = lastTap && now() - lastTap.time <= DOUBLE_TAP_MS && lastTap.layer === place.layer && lastTap.step >= run.start && lastTap.step <= run.end;
+    lastTap = double ? null : {time: now(), layer: place.layer, step: place.step};
+    if (double) selectRun(place);
+    else if (g.touch) selectCell(place.layer, place.step, {extend: rangeMode});
+    else if (g.deferred) selectCell(place.layer, place.step);
+    else mark();
+  }
+
+  // Two fingers pinch to zoom the columns and pan to scroll; a quick tap of
+  // two undoes and of three redoes. The first finger's press ends unused.
+  function startMulti() {
+    if (gesture) { clearTimeout(gesture.timer);gesture = null; }
+    const first = Math.min(...[...touches.values()].map(point => point.t0));
+    multi ??= {t0: first, count: 0, tap: true, moved: false, base: null};
+    multi.count = Math.max(multi.count, touches.size);
+    if (now() - multi.t0 > TAP_LAND_MS) multi.tap = false;
+    travelled();
+    multi.base = touches.size > 1 ? pinchBase() : null;
+    mark();
+  }
+  // A finger that moved more than HOLD_SLOP px, before the others landed too, makes it no tap.
+  function travelled() {
+    if ([...touches.values()].some(point => Math.hypot(point.x - point.x0, point.y - point.y0) > HOLD_SLOP)) { multi.tap = false;multi.moved = true; }
+  }
+  function pinchBase() {
+    const [a, b] = touches.values(), box = sheet.getBoundingClientRect(), mid = {x: (a.x + b.x) / 2, y: (a.y + b.y) / 2};
+    return {distance: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)), mid, cell: cellSize(), top: sheet.scrollTop,
+      step: (mid.x - box.left - sheetSizes().header + sheet.scrollLeft) / cellSize()};
+  }
+  function moveMulti() {
+    travelled();
+    const base = multi.base;
+    if (!multi.moved || !base || touches.size < 2) return;
+    const [a, b] = touches.values(), box = sheet.getBoundingClientRect(), mid = {x: (a.x + b.x) / 2, y: (a.y + b.y) / 2};
+    // The step under the fingers' midpoint stays under it.
+    setCell(base.cell * Math.hypot(a.x - b.x, a.y - b.y) / base.distance);
+    sheet.scrollLeft = Math.max(0, base.step * cellSize() - (mid.x - box.left - sheetSizes().header));
+    sheet.scrollTop = Math.max(0, base.top - (mid.y - base.mid.y));
+  }
+  function liftMulti(cancelled) {
+    if (cancelled || now() - multi.t0 > TAP_LIFT_MS) multi.tap = false;
+    if (touches.size) { multi.base = touches.size > 1 ? pinchBase() : null;return; }
+    const {tap, count, moved} = multi;
+    multi = null;
+    unlisten();
+    if (tap && count === 2) session.undo();
+    else if (tap && count >= 3) session.redo();
+    if (moved) { followed = `${frame()?.edge}:${frame()?.index}:${active}`;onChange(); }
+    if (edge()) mark();
+  }
+
+  sheet.addEventListener('pointerdown', down);
+  // Right-click opens the cel menu; a long press of a finger or the Pencil
+  // does it through the press, so the browser's own menu is ignored then.
+  sheet.addEventListener('contextmenu', event => {
+    event.preventDefault();
+    if (!edge() || gesture || multi || touches.size || !event.target.closest?.('[data-sheet-lane]')) return;
+    pressCell(locate(event));
+    openMenu(event);
+  });
+  // Ctrl or Cmd with the wheel zooms about the pointer; otherwise the wheel
+  // scrolls, vertically only when there are rows to scroll.
+  sheet.addEventListener('wheel', event => {
+    if (!edge()) return;
+    event.preventDefault();
+    if (event.ctrlKey || event.metaKey) {
+      const box = sheet.getBoundingClientRect(), x = event.clientX - box.left - sheetSizes().header, step = (x + sheet.scrollLeft) / cellSize();
+      setCell(cellSize() * Math.exp(-event.deltaY * 0.003));
+      sheet.scrollLeft = Math.max(0, step * cellSize() - x);
+      onChange();
+      return;
+    }
+    const tall = sheet.scrollHeight > sheet.clientHeight;
+    const across = event.deltaX || (event.shiftKey || !tall ? event.deltaY : 0);
+    sheet.scrollLeft = Math.max(0, sheet.scrollLeft + across);
+    if (tall && !event.shiftKey) sheet.scrollTop = Math.max(0, sheet.scrollTop + event.deltaY);
+  }, {passive: false});
+  sheet.addEventListener('change', event => {
+    if (event.target.matches('[data-layer-select]')) activate(Number(event.target.value));
+  });
+  // Keys are optional (6.11): arrows select, Shift extends, Alt moves the
+  // selected steps, Delete removes them and Enter opens the cel menu.
+  sheet.addEventListener('keydown', event => {
+    const f = frame(), e = edge();
+    if (!f || !e || event.target !== sheet || event.metaKey || event.ctrlKey) return;
+    const across = {ArrowLeft: -1, ArrowRight: 1}[event.key], upDown = {ArrowUp: -1, ArrowDown: 1}[event.key];
+    const ids = rows().map(layer => layer.id), row = id => ids[clamp(ids.indexOf(id) + (upDown ?? 0), 0, ids.length - 1)];
+    const handled = () => { event.preventDefault();event.stopPropagation(); };
+    if (across && event.altKey) { handled();nudge(across); }
+    else if ((across || upDown) && event.shiftKey) { handled();selectCell(row(selection.focus.layer), clamp(selection.focus.step + (across ?? 0), 0, e.steps - 1), {extend: true}); }
+    else if (across) { handled();selectCell(active, clamp(f.index + across, 0, e.steps - 1)); }
+    else if (upDown) { handled();selectCell(row(active), f.index); }
+    else if (event.key === 'Home' || event.key === 'End') { handled();selectCell(active, event.key === 'Home' ? 0 : e.steps - 1); }
+    else if ((event.key === 'Delete' || event.key === 'Backspace') && !event.altKey) { handled();removeSelected(); }
+    else if (event.key === 'Enter' || event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
+      handled();
+      const box = grid.querySelector('[data-selection-box]').getBoundingClientRect();
+      onMenu({x: box.left, y: box.top});
+    }
+  });
+
+  function update(event) {
+    if (['open', 'close', 'reload'].includes(event.reason)) {
+      thumbs.clear();dirty.clear();
+      selection = null;active = null;followed = null;
+      clearTimeout(gesture?.timer);gesture = null;
+    }
+    if (['open', 'close', 'reload', 'edit', 'undo', 'redo'].includes(event.reason)) version++;
+    if (event.reason === 'edit') for (const id of event.frames ?? []) dirty.add(id);
+    render();
+  }
+  render();
+
+  return {
+    element: sheet,
+    update,
+    render,
+    record,
+    removeSelected,
+    // The thumbnail canvas of a drawing, as the runs show it, for Use drawing….
+    thumbnail: id => doc()?.pixels.has(id) ? thumbnail(id, !playing()) : null,
+    // The selection: {edge, layers (top first), start, end}, or null
+    // without an active edge.
+    get selection() {
+      if (!edge()) return null;
+      normalize();
+      const box = bounds();
+      return selection && {edge: frame().edge, layers: box.layers, start: box.start, end: box.end};
+    },
+    // The active layer's id.
+    get layer() { return edge() ? activeLayer()?.id ?? null : null; },
+    get compact() { return compact(); },
+    // true or false stores the user's choice; null returns to the default.
+    setCompact(value) {
+      compactChoice = value === null ? null : Boolean(value);
+      try { if (value === null) storage?.removeItem(COMPACT_KEY);else storage?.setItem(COMPACT_KEY, String(compactChoice)); } catch {}
+      followed = null;
+      render();onChange();
+    },
+    get cell() { return cellSize(); },
+    get zoomLimits() { return sheetSizes().zoom; },
+    zoomBy,
+    get range() { return rangeMode; },
+    setRange(value) { rangeMode = Boolean(value);onChange(); },
+    destroy() {
+      clearTimeout(gesture?.timer);
+      gesture = null;multi = null;touches.clear();
+      unlisten();
+      parent.replaceChildren();
+    },
+  };
+}

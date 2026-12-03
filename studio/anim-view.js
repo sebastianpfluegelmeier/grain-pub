@@ -1,22 +1,24 @@
 // The animation view (docs/animation-graph-plan.md section 6): the list of
 // .grainanim files, the open document, autosave, conflicts and undo. The
-// canvas, graph and frame timeline are separate components mounted into the
+// canvas, graph and dope sheet are separate components mounted into the
 // regions created here; they read the document through `session` and change
 // it only through `session.edit`, which records undo and schedules the save.
 //
 // A vector animation (docs/vector-animation-design.md) shows the vector
 // canvas, its shapes panel and the keyframe timeline in place of the pixel
-// canvas and the frame timeline. They are mounted when the first vector
+// canvas and the dope sheet. They are mounted when the first vector
 // animation opens; from then on every component sees every event and shows
 // nothing for the other kind of animation, while keys and the preview go only
 // to the components on show.
 
 import {decodeAnimation, encodeAnimation, MAX_SIDE} from './anim-format.js';
 import {newAnimation, createHistory, recordEdit, undo, redo, groupByFolder, uniqueName,
-  checkAnimationName, nodeById, edgeById, resizeAnimation, isVectorDocument, ANCHORS, FORMATS, VECTOR, MAX_FPS, EXTENSION} from './anim-model.js';
+  checkAnimationName, nodeById, edgeById, celsOf, resizeAnimation, isVectorDocument, ANCHORS, FORMATS, VECTOR, MAX_FPS, EXTENSION} from './anim-model.js';
 import {createAnimationGraph} from './anim-graph.js';
 import {createAnimationCanvas} from './anim-canvas.js';
 import {createAnimationTimeline} from './anim-timeline.js';
+import {sheetSizes, MIN_FULL_HEIGHT} from './anim-dopesheet.js';
+import {changeDrawingRate, RATE_FACTORS} from './anim-cels.js';
 import {createAnimationPreview} from './anim-preview.js';
 import {createVectorCanvas} from './anim-vector-canvas.js';
 import {createVectorPanel} from './anim-vector-panel.js';
@@ -59,7 +61,8 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
       <div id="anim-graph" class="anim-region"></div>
       <div id="anim-details" class="anim-details"></div>
     </section>
-    <section id="anim-timeline" class="anim-region anim-timeline" aria-label="Frame timeline"></section>
+    <div class="anim-divider" data-resize="timeline" role="separator" tabindex="0" aria-orientation="horizontal" aria-label="Resize dope sheet" title="Drag to set the most height the full dope sheet takes"></div>
+    <section id="anim-timeline" class="anim-region anim-timeline" aria-label="Dope sheet"></section>
     <section id="anim-vector-timeline" class="anim-region anim-timeline" aria-label="Keyframe timeline" hidden></section>
     <dialog class="anim-dialog" data-new-dialog>
       <form method="dialog" data-new-form>
@@ -93,6 +96,15 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
         </fieldset>
         <p class="field-error" role="alert" data-resize-error></p>
         <div class="dialog-actions"><button type="button" value="cancel" data-resize-cancel>Cancel</button><button class="primary" value="resize">Resize</button></div>
+      </form>
+    </dialog>
+    <dialog class="anim-dialog" data-rate-dialog>
+      <form method="dialog" data-rate-form>
+        <h2>Change drawings per second, keep timing</h2>
+        <p class="anim-dialog-note" data-rate-note></p>
+        <div class="anim-rate-choices" data-rate-choices></div>
+        <p class="field-error" role="alert" data-rate-error></p>
+        <div class="dialog-actions"><button type="button" value="cancel" data-rate-cancel>Cancel</button></div>
       </form>
     </dialog>`;
   const $ = selector => parent.querySelector(selector);
@@ -198,18 +210,27 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     // of the active edge once the edit is recorded, and `shape` selects a
     // shape of the active vector edge: an index, null, or a function that
     // gets the edit's result and returns one.
+    //
+    // A transform pending on the canvas is applied first, as its own undo
+    // step, so the edit sees the frame as the stage shows it.
     edit(change, options = {}) {
       if (!open) throw new Error('Open an animation first.');
       if (conflict) throw new Error('Reload or overwrite the animation before editing it.');
+      session.settle();
       const result = recordEdit(open.history, open.doc, change, options);
       if (result !== undefined) {
         const frames = new Set(options.frames ?? []);
         if (Number.isInteger(options.frameIndex)) frameIndex = options.frameIndex;
         if (options.shape !== undefined) shapeIndex = typeof options.shape === 'function' ? options.shape(result) ?? null : options.shape;
-        changed('edit', {frames: [...frames]});
+        changed('edit', {frames: [...frames], entry: open.history.undo.at(-1)});
       }
       return result;
     },
+    // Applies work a component holds outside the document, a transform
+    // pending on the canvas (7.1), so what is read, edited or saved next is
+    // what the stage shows. Edits and saves call it themselves; a component
+    // calls it before it reads pixels to copy them.
+    settle() { canvas.settle(); },
     undo: () => historyStep(undo, 'undo'),
     redo: () => historyStep(redo, 'redo'),
     get canUndo() { return Boolean(open && !conflict && open.history.undo.length); },
@@ -225,12 +246,14 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
       notify('select');
     },
     // The selected frame: {edge, index, id, count} for the active edge, or
-    // null when no edge is active or the active edge is a vector edge.
+    // null when no edge is active or the active edge is a vector edge. The
+    // index is a step and `id` the cel of layer 0 there.
     get frame() {
       const edge = activeEdge === null || !open ? null : edgeById(open.doc, activeEdge);
-      if (!edge || !Array.isArray(edge.frames)) return null;
-      const index = Math.max(0, Math.min(edge.frames.length - 1, frameIndex));
-      return {edge: edge.id, index, id: edge.frames[index], count: edge.frames.length};
+      const cels = edge && celsOf(edge);
+      if (!cels) return null;
+      const index = Math.max(0, Math.min(edge.steps - 1, frameIndex));
+      return {edge: edge.id, index, id: cels[index], count: edge.steps};
     },
     // The id of the active edge: the one the canvas and the timeline show,
     // or null.
@@ -299,7 +322,10 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     // `listener({reason, doc, asset, selection, frame, time, shape})` runs
     // after open, close, edit, undo, redo, reload, rename, select, frame,
     // time, shape and parameters. Edit events also carry `frames`, the frame
-    // ids the edit listed. Returns a function that removes the listener.
+    // ids the edit listed. Edit, undo and redo events carry `entry`, the
+    // history entry recorded, undone or redone: an object to keep state per
+    // undo step by (a WeakMap key), never to change. Returns a function that
+    // removes the listener.
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
   };
   // The open asset's path as code names it, as the host's import writes it:
@@ -322,11 +348,13 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
   const parts = [];
   const graph = createAnimationGraph({parent: regions.graph, details: regions.details, session, onPlayGraph: () => preview.toggle()});
   // The timeline asks before the canvas, so its keys (, . N O) are not tool keys.
-  const timeline = createAnimationTimeline({parent: regions.timeline, session, onGhostsChange: () => canvas.draw(), onError});
+  const timeline = createAnimationTimeline({parent: regions.timeline, session, storage, onGhostsChange: () => canvas.draw(), onError,
+    onTween: mode => canvas.tween(mode)});
   // A tap on Space pauses the graph preview while it runs, otherwise it plays
   // the selected edge.
   const canvas = createAnimationCanvas({parent: regions.canvas, session, onInteract: () => timeline.stop(),
-    onTogglePlay: () => preview.active ? preview.togglePause() : timeline.togglePlay(), ghosts: () => timeline.ghosts(), storage});
+    onTogglePlay: () => preview.active ? preview.togglePause() : timeline.togglePlay(), ghosts: () => timeline.ghosts(),
+    ghostStyle: () => timeline.onion, storage});
   // The vector components, {canvas, panel, timeline}, once a vector
   // animation has been opened.
   let vector = null;
@@ -417,8 +445,9 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
   }
   function historyStep(apply, reason) {
     if (!open || conflict) return false;
-    if (!apply(open.history, open.doc)) return false;
-    changed(reason);
+    const entry = apply(open.history, open.doc);
+    if (!entry) return false;
+    changed(reason, {entry});
     return true;
   }
 
@@ -458,8 +487,12 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     status();
     return savePromise;
   }
-  // Saves now and waits for every request in flight.
-  async function flush(options) {
+  // Saves now and waits for every request in flight. With `settle`, a
+  // transform pending on the canvas is applied first: when the animation is
+  // left, copied or the app may be closing. A background save (the
+  // animator's sync) leaves it pending.
+  async function flush({settle = false, ...options} = {}) {
+    if (settle) session.settle();
     await save(options);
     while (savePromise) await savePromise;
   }
@@ -467,7 +500,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
   // document that could not be saved.
   async function leaveOpen() {
     if (!open) return true;
-    await flush();
+    await flush({settle: true});
     if (!dirty) return true;
     const reason = conflict ? 'changed on disk' : 'could not be saved';
     return confirm(`${open.name} ${reason}. Discard its unsaved changes?`);
@@ -549,7 +582,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     await refresh();renderDocument();notify('rename');
   }
   async function duplicate(item) {
-    if (open && keyOf(open) === keyOf(item)) await flush();
+    if (open && keyOf(open) === keyOf(item)) await flush({settle: true});
     const directory = item.path.slice(0, item.path.lastIndexOf('/') + 1);
     const siblings = items.filter(entry => entry.folder === item.folder && entry.path.startsWith(directory) && !entry.path.slice(directory.length).includes('/'));
     const name = uniqueName(item.name + ' copy', siblings.map(entry => entry.name));
@@ -577,12 +610,12 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     await refresh();
   }
   async function useInTimeline(item) {
-    if (open && keyOf(open) === keyOf(item)) await flush();
+    if (open && keyOf(open) === keyOf(item)) await flush({settle: true});
     await onUseInTimeline?.(item);
   }
   // The file is saved first, so the export has the latest edits.
   async function exportItem(item) {
-    if (open && keyOf(open) === keyOf(item)) await flush();
+    if (open && keyOf(open) === keyOf(item)) await flush({settle: true});
     await onExport?.(item);
   }
 
@@ -614,8 +647,9 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     const {doc} = open;
     const toggle = (kind, label) => `<button class="anim-icon-button anim-panel-toggle" data-toggle-panel="${kind}" aria-pressed="${!hidden[kind]}" aria-label="${label}" title="${hidden[kind] ? 'Show' : 'Hide'} the ${label.toLowerCase()}">${icon(kind === 'list' ? 'list' : 'animation-graph')}</button>`;
     const resizeTitle = isVectorDocument(doc) ? 'Change the canvas size around an anchor; the shapes keep their place there' : 'Pad or crop every frame around an anchor';
+    const rate = isVectorDocument(doc) ? '' : `<button data-rate-change title="Change drawings per second, keep timing: every drawing stays on screen as long as before" ${conflict ? 'disabled' : ''}>Drawing rate…</button>`;
     host.innerHTML = `${collapsible ? toggle('list', 'Animations') : ''}<div class="anim-document-title"><h2>${text(open.name)}</h2><span class="anim-document-size">${doc.width} × ${doc.height} ${doc.format}</span>
-      <button data-resize-canvas title="${resizeTitle}" ${conflict ? 'disabled' : ''}>Resize canvas…</button></div>
+      <button data-resize-canvas title="${resizeTitle}" ${conflict ? 'disabled' : ''}>Resize canvas…</button>${rate}</div>
       ${collapsible ? toggle('graph', 'Graph') : ''}
       ${conflict ? `<div class="anim-conflict" role="alert"><p>${text(conflict)}</p><button data-reload>Reload</button><button data-overwrite>Overwrite</button></div>` : ''}`;
   }
@@ -673,6 +707,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     const panel = event.target.closest('[data-toggle-panel]');
     if (panel) togglePanel(panel.dataset.togglePanel);
     else if (event.target.closest('[data-resize-canvas]')) openResizeDialog();
+    else if (event.target.closest('[data-rate-change]')) openRateDialog();
     else if (event.target.closest('[data-reload]')) await reload();
     else if (event.target.closest('[data-overwrite]')) await overwrite();
   });
@@ -748,6 +783,41 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     }
   };
 
+  // Change drawings per second, keep timing (docs/animation-suite.md 7.2):
+  // ×2 and ×3 show every cel two or three times, ÷2 and ÷3 keep every second
+  // or third step. One undo step over every edge; the current step keeps its
+  // place in time. A refusal names its reason and leaves the dialog open.
+  function changeRate(factor) {
+    if (!open) throw new Error('Open an animation first.');
+    const index = session.frame?.index ?? 0, k = factor > 1 ? factor : Math.round(1 / factor);
+    const edit = changeDrawingRate(open.doc, factor);
+    return session.edit(edit.change, {...edit, frameIndex: factor > 1 ? index * k : Math.floor(index / k)});
+  }
+  const rateDialog = $('[data-rate-dialog]');
+  const rateLabel = factor => factor > 1 ? `×${factor}` : `÷${Math.round(1 / factor)}`;
+  function openRateDialog() {
+    if (!open || conflict || isVectorDocument(open.doc)) return;
+    const fps = open.doc.fps;
+    $('[data-rate-note]').textContent = `Now ${fps} drawings per second. Each step is shown more or fewer times, so every drawing stays on screen as long as before and motion gets finer or coarser.`;
+    $('[data-rate-choices]').innerHTML = RATE_FACTORS.map((factor, index) => {
+      const next = factor > 1 ? fps * factor : fps / Math.round(1 / factor);
+      return `<button type="button" data-rate="${index}" title="${Number.isInteger(next) ? `${next} drawings per second` : ''}">${rateLabel(factor)}${Number.isInteger(next) ? ` · ${next} / s` : ''}</button>`;
+    }).join('');
+    $('[data-rate-error]').textContent = '';
+    rateDialog.showModal?.();
+  }
+  $('[data-rate-cancel]').onclick = () => rateDialog.close?.();
+  $('[data-rate-choices]').onclick = event => {
+    const button = event.target.closest('[data-rate]');
+    if (!button) return;
+    try {
+      changeRate(RATE_FACTORS[Number(button.dataset.rate)]);
+      rateDialog.close?.();
+    } catch (failure) {
+      $('[data-rate-error]').textContent = failure.message || String(failure);
+    }
+  };
+
   // Undo and redo while focus is outside text fields. Returns true when the
   // key was handled.
   function handleKey(event) {
@@ -767,7 +837,6 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
 
   // Draggable borders, as in the workspace dividers. Sizes are kept per browser.
   // Each is [custom property, smallest size, room left for the rest].
-  // The frame timeline has no border to drag: it is as tall as its one row of frames.
   const sizes = {graph: ['--anim-graph-width', 220, 480], graphHeight: ['--anim-graph-height', 140, 420]};
   function setSize(kind, value) {
     const [property, minimum, rest] = sizes[kind], box = parent.getBoundingClientRect();
@@ -776,10 +845,10 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     parent.style.setProperty(property, size + 'px');
     try { storage?.setItem('studio-' + property.slice(2), String(size)); } catch {}
   }
-  for (const [property] of Object.values(sizes)) {
+  for (const [property] of [...Object.values(sizes), ['--anim-timeline-height']]) {
     try { const stored = Number(storage?.getItem('studio-' + property.slice(2)));if (stored > 0) parent.style.setProperty(property, stored + 'px'); } catch {}
   }
-  for (const handle of parent.querySelectorAll('[data-resize]')) {
+  for (const handle of parent.querySelectorAll('[data-resize="graph"]')) {
     // A stacked layout (portrait) puts the graph below the frames; its border
     // then lies flat and sets the graph's height instead of its width.
     const target = () => {
@@ -802,10 +871,37 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     };
   }
 
+  // The full dope sheet is as tall as its rows, up to a cap that its border
+  // sets (6.1): at least MIN_FULL_HEIGHT, and never so tall that the drawing
+  // row keeps less than its least height.
+  function setTimelineHeight(value) {
+    const minimum = MIN_FULL_HEIGHT, part = regions.timeline.getBoundingClientRect().height;
+    const room = $('.anim-canvas-area').getBoundingClientRect().height - sheetSizes().drawing;
+    const size = Math.round(Math.max(minimum, Math.min(Math.max(minimum, part + room), value)));
+    parent.style.setProperty('--anim-timeline-height', size + 'px');
+    try { storage?.setItem('studio-anim-timeline-height', String(size)); } catch {}
+    return size;
+  }
+  const timelineHandle = $('[data-resize="timeline"]');
+  const timelineHeight = () => regions.timeline.getBoundingClientRect().height;
+  timelineHandle.onpointerdown = event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const from = event.clientY, height = timelineHeight();
+    const move = e => setTimelineHeight(height + from - e.clientY);
+    const end = () => { document.removeEventListener('pointermove', move);document.removeEventListener('pointerup', end);document.removeEventListener('pointercancel', end); };
+    document.addEventListener('pointermove', move);document.addEventListener('pointerup', end);document.addEventListener('pointercancel', end);
+  };
+  timelineHandle.onkeydown = event => {
+    const keys = {ArrowUp: 20, ArrowDown: -20};
+    if (!(event.key in keys)) return;
+    event.preventDefault();setTimelineHeight(timelineHeight() + keys[event.key]);
+  };
+
   // Quitting the desktop app does not ask the page about unsaved work, so the
-  // view saves whenever it might be closed.
-  const saveOnBlur = () => { flush().catch(() => {}); };
-  const saveOnUnload = () => { save({keepalive: true}).catch(() => {}); };
+  // view saves whenever it might be closed, with a pending transform applied.
+  const saveOnBlur = () => { flush({settle: true}).catch(() => {}); };
+  const saveOnUnload = () => { session.settle();save({keepalive: true}).catch(() => {}); };
   window.addEventListener('blur', saveOnBlur);
   window.addEventListener('beforeunload', saveOnUnload);
   window.addEventListener('pagehide', saveOnUnload);
@@ -826,14 +922,15 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     handleKey,
     refresh,
     flush,
-    async show() { visible = true;preview.setVisible(true);await refresh(); },
-    async hide() { visible = false;timeline.stop();vector?.timeline.stop();preview.setVisible(false);await flush(); },
+    async show() { visible = true;preview.setVisible(true);canvas.setVisible(true);await refresh(); },
+    async hide() { visible = false;timeline.stop();vector?.timeline.stop();preview.setVisible(false);canvas.setVisible(false);await flush({settle: true}); },
     get visible() { return visible; },
     get items() { return items; },
     get selected() { return selectedItem(); },
     open: openItem,
     create,
     resize: resizeCanvas,
+    changeRate,
     rename,
     duplicate,
     remove,

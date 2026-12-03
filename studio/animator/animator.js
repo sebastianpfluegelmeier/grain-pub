@@ -154,7 +154,7 @@ export async function createAnimator({root, backend, storage = globalThis.localS
   const noPageZoom = event => event.preventDefault();
   doc.addEventListener('gesturestart', noPageZoom);
   // Switching apps on an iPad hides the page and may end it without an unload.
-  const onVisibility = () => { if (doc.visibilityState === 'hidden') view.flush().catch(() => {}); };
+  const onVisibility = () => { if (doc.visibilityState === 'hidden') view.flush({settle: true}).catch(() => {}); };
   doc.addEventListener('visibilitychange', onVisibility);
 
   setupTheme(doc, storage ?? {getItem: () => null, setItem() {}}, null, showError);

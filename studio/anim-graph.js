@@ -40,10 +40,10 @@ const text = value => String(value).replace(/[&<>"']/g, c => ({'&': '&amp;', '<'
 const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
 const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 // A vector edge lasts a number of seconds instead of holding frames.
-const isVectorEdge = edge => !Array.isArray(edge.frames);
+const isVectorEdge = edge => Array.isArray(edge.shapes);
 const seconds = value => String(Math.round(value * 1000) / 1000);
 // How long an edge is: its frame count, or its length in seconds.
-const spanLabel = edge => isVectorEdge(edge) ? `${seconds(edge.length)} s` : plural(edge.frames.length, 'frame');
+const spanLabel = edge => isVectorEdge(edge) ? `${seconds(edge.length)} s` : plural(edge.steps, 'frame');
 let instances = 0;
 
 // `onPlayGraph()` runs when the Play graph toggle is pressed; the preview
@@ -409,7 +409,7 @@ export function createAnimationGraph({parent, details, session, confirm: ask = m
       const endMarker = arrow(isSelected('edge', edge.id) || (playing && !reversed));
       const startMarker = arrow(isSelected('edge', edge.id) || reversed);
       // The label is the frame count, or the length in seconds on a vector edge.
-      const frames = isVectorEdge(edge) ? seconds(edge.length) + 's' : String(edge.frames.length);
+      const frames = isVectorEdge(edge) ? seconds(edge.length) + 's' : String(edge.steps);
       const description = loop ? `Loop on ${name(edge.from)}` : `Edge from ${name(edge.from)} to ${name(edge.to)}`;
       const flags = [spanLabel(edge), !loop && edge.bidirectional && 'bidirectional', edge.cancelable && 'cancelable'].filter(Boolean).join(', ');
       const labelWidth = frames.length * 6.2 + 8;
@@ -492,7 +492,7 @@ export function createAnimationGraph({parent, details, session, confirm: ask = m
       // A vector edge shows its length as a field in seconds; a pixel edge its frame count.
       const span = vectorEdge
         ? `<label class="anim-detail-length" title="How long the edge plays at rate 1. Shortening it drops the keyframes after its new end.">Length · s<input type="number" data-edge-length data-focus="length" min="${MIN_EDGE_LENGTH}" max="${MAX_EDGE_LENGTH}" step="0.05" value="${seconds(edge.length)}" ${disabled}></label>`
-        : `<p class="anim-detail-note" data-frame-count>${plural(edge.frames.length, 'frame')}</p>`;
+        : `<p class="anim-detail-note" data-frame-count>${spanLabel(edge)}</p>`;
       const content = vectorEdge ? 'shapes' : 'frames';
       // The heading names both ends; each name selects its state.
       markup += `<section class="anim-details-selection" aria-label="Selected edge">

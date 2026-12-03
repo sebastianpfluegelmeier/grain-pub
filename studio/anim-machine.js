@@ -20,21 +20,25 @@ export const ZERO_SEED_REPLACEMENT = 0x9E3779B9;
 const UNREACHABLE = 0xFFFFFFFF;
 
 // Builds the lookups the machine needs from metadata or an editor document
-// (both have fps, nodes and edges with the same field names). Vector metadata
-// and documents have no fps, and their edges a length instead of frames; the
-// graph's fps is then null. The input is assumed valid; anim-format.js
-// validates files.
+// (both have fps, nodes and edges with the same field names). A pixel edge
+// lasts `steps` steps: an editor document's edges have `steps`, and format 1
+// metadata gives its frame count instead (docs/animation-suite.md S1).
+// Vector metadata and documents have no fps, and their edges a length
+// instead; the graph's fps is then null. The input is assumed valid;
+// anim-format.js validates files.
 export function buildGraph({fps, nodes, edges}) {
   const indexOf = new Map(nodes.map((node, index) => [node.id, index]));
   const edgeEnds = edges.map(edge => [indexOf.get(edge.from), indexOf.get(edge.to)]);
-  return {fps: typeof fps === 'number' ? fps : null, nodes, edges, edgeEnds, distances: buildDistances(nodes.length, edges, edgeEnds)};
+  const vector = typeof fps !== 'number';
+  const steps = edges.map(edge => vector ? 0 : edge.steps ?? edge.frames.length);
+  return {fps: vector ? null : fps, nodes, edges, edgeEnds, steps, distances: buildDistances(nodes.length, edges, edgeEnds)};
 }
 
 export const isVector = graph => graph.fps === null;
 
-// What urgency classes and route ties compare (rules 7 and 8): the number of
-// drawings of a pixel edge, the length of a vector edge.
-const span = (graph, edge) => isVector(graph) ? graph.edges[edge].length : graph.edges[edge].frames.length;
+// What urgency classes and route ties compare (rules 7 and 8): the steps of
+// a pixel edge, the length of a vector edge.
+const span = (graph, edge) => isVector(graph) ? graph.edges[edge].length : graph.steps[edge];
 
 export function nodeIndex(graph, id) {
   const index = graph.nodes.findIndex(node => node.id === id);
@@ -74,9 +78,9 @@ export function distance(graph, from, to) {
   return value === UNREACHABLE ? null : value;
 }
 
-// FNV-1a 64 over the same bytes as Graph::structure_hash in Rust: a vector
-// edge contributes the bits of its length in place of the frame count.
-// Returns a 16-digit hex string.
+// FNV-1a 64 over the same bytes as Graph::structure_hash in Rust: a pixel
+// edge contributes its steps (a format 1 edge's frame count), a vector edge
+// the bits of its length. Returns a 16-digit hex string.
 export function structureHash(graph) {
   let hash = 0xcbf29ce484222325n;
   const mask = (1n << 64n) - 1n;
@@ -87,12 +91,12 @@ export function structureHash(graph) {
   u32(graph.nodes.length);
   for (const node of graph.nodes) u32(node.id);
   u32(graph.edges.length);
-  for (const edge of graph.edges) {
+  graph.edges.forEach((edge, index) => {
     u32(edge.id); u32(edge.from); u32(edge.to);
     byte((edge.bidirectional ? 1 : 0) | (edge.cancelable ? 2 : 0));
     if (isVector(graph)) f64(edge.length);
-    else u32(edge.frames.length);
-  }
+    else u32(graph.steps[index]);
+  });
   return hash.toString(16).padStart(16, '0');
 }
 
@@ -155,10 +159,10 @@ function resolve(graph, request) {
 
 // Advances the machine by one rendered frame. inputs: {state, urgency, rate,
 // loop, randomize}; missing optional fields take the builtin's defaults.
-// Returns {state, frame, time}: frame is a pool index (or frame id for an
-// editor document), or null for empty output and on vector edges; time is
-// currentTime on vector edges, otherwise null. The input state is not
-// modified.
+// Returns {state, frame, time}: frame is currentFrame, a pool index of
+// format 1 metadata, or null for empty output, on edges without frames (an
+// editor document's) and on vector edges; time is currentTime on vector
+// edges, otherwise null. The input state is not modified.
 export function tick(graph, state, inputs, dt) {
   const looping = inputs.loop ?? true;
   const next = cloneState(state);
@@ -257,11 +261,11 @@ function advanceSeconds(machine, seconds) {
   }
 }
 
-// Rule 4: one drawing forward; past the last frame, arrive and decide.
+// Rule 4: one step forward; past the last step, arrive and decide.
 function step(machine) {
   const position = machine.state.position;
   if (position.kind !== 'edge') return;
-  if (position.step + 1 < machine.graph.edges[position.edge].frames.length) {
+  if (position.step + 1 < machine.graph.steps[position.edge]) {
     machine.state.position = {...position, step: position.step + 1};
   } else {
     decide(machine, arrival(machine.graph, position.edge, position.reversed));
@@ -380,9 +384,20 @@ function rotate(machine, key, members) {
   return edge;
 }
 
-export function currentFrame(graph, state) {
+// The shown step on the playing pixel edge (S1): the play step, counted
+// from the end on a reversed edge. null while nothing plays and for vector
+// animations.
+export function currentStep(graph, state) {
   const position = state.position;
   if (position.kind !== 'edge' || isVector(graph)) return null;
-  const frames = graph.edges[position.edge].frames;
-  return frames[position.reversed ? frames.length - 1 - position.step : position.step];
+  return position.reversed ? graph.steps[position.edge] - 1 - position.step : position.step;
+}
+
+// The frame at the shown step of a format 1 edge, or null. An editor
+// document's edges have no frames: what they show is in their content.
+export function currentFrame(graph, state) {
+  const step = currentStep(graph, state);
+  if (step === null) return null;
+  const frames = graph.edges[state.position.edge].frames;
+  return Array.isArray(frames) ? frames[step] : null;
 }

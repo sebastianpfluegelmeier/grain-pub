@@ -5,8 +5,8 @@
 // program. The rules all live in anim-machine.js; this file only feeds it
 // inputs and time and shows the result in the graph and the canvas.
 
-import {buildGraph, createMachineState, tick, structureHash, distance, currentTime, isVector, MAX_RATE} from './anim-machine.js';
-import {nodeById, nodeLabel} from './anim-model.js';
+import {buildGraph, createMachineState, tick, structureHash, distance, currentTime, currentStep, isVector, MAX_RATE} from './anim-machine.js';
+import {nodeById, nodeLabel, celsOf} from './anim-model.js';
 import {icon} from './icons.js';
 
 // The defaults of the animation_graph call (section 2.2).
@@ -25,6 +25,14 @@ const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 // Control values as Grain literals: at most three decimals, no trailing zeros.
 const literal = value => String(Math.round(value * 1000) / 1000);
 
+// The frame id the machine shows: the cel of layer 0 at the shown step of the
+// playing edge, or null for the empty output, an empty cel and vector edges.
+// Layer 0 is the only layer of a format 1 document.
+export function shownFrame(graph, state) {
+  const step = currentStep(graph, state);
+  return step === null ? null : celsOf(graph.edges[state.position.edge])?.[step] ?? null;
+}
+
 // The stepping core, without the DOM: the machine state, the call's inputs
 // and the graph built from the document. `step(dt)` is one rendered frame.
 export function createPlayer({seed = PREVIEW_SEED} = {}) {
@@ -35,7 +43,7 @@ export function createPlayer({seed = PREVIEW_SEED} = {}) {
     inputs,
     get graph() { return graph; },
     get state() { return state; },
-    // Takes a new graph (metadata or an editor document). As in the runtime
+    // Takes a new graph (an editor document). As in the runtime
     // (rule 11), a change of structure restarts the machine and a change of
     // pixels, names, positions or fps keeps it. Returns true on a restart.
     setGraph(source) {
@@ -50,9 +58,8 @@ export function createPlayer({seed = PREVIEW_SEED} = {}) {
     // Advances one rendered frame of `dt` seconds and returns the frame id to
     // show, or null for the empty output and on vector edges.
     step(dt) {
-      const result = tick(graph, state, inputs, dt);
-      state = result.state;
-      return result.frame;
+      state = tick(graph, state, inputs, dt).state;
+      return shownFrame(graph, state);
     },
     // Seconds on the playing vector edge in its own direction, or null.
     get time() { return currentTime(graph, state); },
@@ -289,7 +296,7 @@ export function createAnimationPreview({session, graph, canvas, timeline, refere
     } else {
       const edge = g.edges[position.edge], [from, to] = g.edgeEnds[position.edge];
       const drawing = isVector(g) ? `${currentTime(g, state).toFixed(2)} s of ${edge.length} s`
-        : `drawing ${position.step + 1} of ${edge.frames.length}`;
+        : `drawing ${position.step + 1} of ${g.steps[position.edge]}`;
       arrival = position.reversed ? from : to;
       if (from === to) where = `Playing the loop on ${name(from)}, ${drawing}.`;
       else where = `Playing the edge from ${name(from)} to ${name(to)}${position.reversed ? ' backwards' : ''}, ${drawing}.`;
