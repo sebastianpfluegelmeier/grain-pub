@@ -19,6 +19,9 @@ import {createAnimationCanvas} from './anim-canvas.js';
 import {createAnimationTimeline} from './anim-timeline.js';
 import {sheetSizes, MIN_FULL_HEIGHT} from './anim-dopesheet.js';
 import {changeDrawingRate, RATE_FACTORS} from './anim-cels.js';
+// Format 2, which the editor only validates (through anim-format.js) until
+// it opens such files in M6.
+import './anim-layers.js';
 import {createAnimationPreview} from './anim-preview.js';
 import {createVectorCanvas} from './anim-vector-canvas.js';
 import {createVectorPanel} from './anim-vector-panel.js';

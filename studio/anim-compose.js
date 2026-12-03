@@ -177,3 +177,30 @@ export function transformMask(mask, width, height, inverse, targetWidth, targetH
   if (inverse) eachCovered(inverse, width, height, targetWidth, targetHeight, (ti, si) => { if (mask[si]) out[ti] = 1; });
   return out;
 }
+
+const CHANNELS = {field: 1, matte: 2, image: 4};
+
+// S8: the output of an S7 entry list, a new zeroed width × height surface of
+// `format`. Entries are ['item', k, ia, ib, ic, id, ie, if, op8, tint] and
+// ['group', op8, entries]; `drawing(k)` returns the bytes of pool drawing k,
+// width × height in the same format with straight alpha. A group is drawn
+// into its own zeroed buffer, which then goes over the output through the
+// identity at the group's op8, so overlaps inside it fade as one.
+export function compositeEntries(format, width, height, entries, drawing) {
+  const Pixels = format === 'image' ? Uint8ClampedArray : Uint8Array;
+  const blank = () => ({format, width, height, data: new Pixels(width * height * CHANNELS[format])});
+  const draw = (target, list) => {
+    for (const entry of list) {
+      if (entry[0] === 'item') {
+        const [, k, ia, ib, ic, id, ie, iF, op8, tint] = entry;
+        transformSurface(target, {format, width, height, data: drawing(k)}, [ia, ib, ic, id, ie, iF], {op8, tint});
+      } else {
+        const [, op8, children] = entry;
+        const layer = draw(blank(), children);
+        for (let pixel = 0; pixel < width * height; pixel++) blendPixel(format, target.data, pixel, layer.data, pixel, op8);
+      }
+    }
+    return target;
+  };
+  return draw(blank(), entries);
+}

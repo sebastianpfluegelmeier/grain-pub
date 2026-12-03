@@ -31,7 +31,8 @@ export function buildGraph({fps, nodes, edges}) {
   const edgeEnds = edges.map(edge => [indexOf.get(edge.from), indexOf.get(edge.to)]);
   const vector = typeof fps !== 'number';
   const steps = edges.map(edge => vector ? 0 : edge.steps ?? edge.frames.length);
-  return {fps: vector ? null : fps, nodes, edges, edgeEnds, steps, distances: buildDistances(nodes.length, edges, edgeEnds)};
+  const graph = {fps: vector ? null : fps, nodes, edges, edgeEnds, steps, distances: buildDistances(nodes.length, edges, edgeEnds)};
+  return Object.assign(graph, buildRoutes(graph));
 }
 
 export const isVector = graph => graph.fps === null;
@@ -43,6 +44,37 @@ const span = (graph, edge) => isVector(graph) ? graph.edges[edge].length : graph
 export function nodeIndex(graph, id) {
   const index = graph.nodes.findIndex(node => node.id === id);
   return index < 0 ? null : index;
+}
+
+// The loops at each node sorted by edge id (rule 9), and per node the other
+// nodes one edge away with the edges rule 8 chooses among on the way there,
+// as Graph::routes in Rust: worked out once per graph, so a step that ends
+// an edge never scans every edge.
+function buildRoutes(graph) {
+  const byId = (a, b) => graph.edges[a].id - graph.edges[b].id;
+  const loops = graph.nodes.map(() => []);
+  const pairs = graph.nodes.map(() => new Map());
+  const add = (from, to, edge) => {
+    if (!pairs[from].has(to)) pairs[from].set(to, []);
+    pairs[from].get(to).push(edge);
+  };
+  graph.edgeEnds.forEach(([from, to], edge) => {
+    // An edge to a missing node, in an editor document mid-edit, has no route.
+    if (from === undefined || to === undefined) return;
+    if (from === to) {
+      loops[from].push(edge);
+      return;
+    }
+    add(from, to, edge);
+    if (graph.edges[edge].bidirectional) add(to, from, edge);
+  });
+  for (const list of loops) list.sort(byId);
+  const transitions = pairs.map(map => [...map].sort((a, b) => a[0] - b[0]).map(([to, members]) => {
+    members.sort(byId);
+    const spans = [...new Set(members.map(edge => span(graph, edge)))].sort((a, b) => a - b);
+    return {to, spans, classes: spans.map(length => members.filter(edge => span(graph, edge) === length))};
+  }));
+  return {loops, transitions};
 }
 
 // Fewest edges between nodes, by node index; bidirectional edges count both
@@ -82,20 +114,39 @@ export function distance(graph, from, to) {
 // edge contributes its steps (a format 1 edge's frame count), a vector edge
 // the bits of its length. Returns a 16-digit hex string.
 export function structureHash(graph) {
+  return hashTopology(graph.nodes, graph.edges, (edge, index, u32, f64) => {
+    if (isVector(graph)) f64(edge.length);
+    else u32(graph.steps[index]);
+  });
+}
+
+// graph_hash of docs/animation-suite.md 3.11: the structure hash of one graph
+// of a pixel animation, by graph id (0 for the main graph). `anim` is format 2
+// metadata or an editor document; a format 1 edge counts its frames, so a
+// format 1 file keeps its hash when it is saved as format 2. Layers, content
+// and names are not hashed, so editing them never restarts playback.
+export function graphHash(anim, id) {
+  const graph = id === 0 ? anim : anim.graphs?.find(candidate => candidate.id === id);
+  if (!graph) throw new Error(`animation has no graph ${id}`);
+  return hashTopology(graph.nodes, graph.edges, (edge, index, u32) => u32(edge.steps ?? edge.frames.length));
+}
+
+// FNV-1a 64 over the node count, node ids, edge count and, per edge, its id,
+// ends and flag byte, then whatever `span(edge, index, u32, f64)` adds.
+function hashTopology(nodes, edges, span) {
   let hash = 0xcbf29ce484222325n;
   const mask = (1n << 64n) - 1n;
   const byte = value => { hash = ((hash ^ BigInt(value)) * 0x100000001b3n) & mask; };
   const u32 = value => { for (let i = 0; i < 4; i++) byte((value >>> (8 * i)) & 0xff); };
   const bits = new DataView(new ArrayBuffer(8));
   const f64 = value => { bits.setFloat64(0, value, true); for (let i = 0; i < 8; i++) byte(bits.getUint8(i)); };
-  u32(graph.nodes.length);
-  for (const node of graph.nodes) u32(node.id);
-  u32(graph.edges.length);
-  graph.edges.forEach((edge, index) => {
+  u32(nodes.length);
+  for (const node of nodes) u32(node.id);
+  u32(edges.length);
+  edges.forEach((edge, index) => {
     u32(edge.id); u32(edge.from); u32(edge.to);
     byte((edge.bidirectional ? 1 : 0) | (edge.cancelable ? 2 : 0));
-    if (isVector(graph)) f64(edge.length);
-    else u32(graph.steps[index]);
+    span(edge, index, u32, f64);
   });
   return hash.toString(16).padStart(16, '0');
 }
@@ -123,21 +174,33 @@ export function shuffle(items, rng) {
 // `step` (pixel edges) and `time` (vector edges, in seconds) count in play
 // order: a reversed edge shows its frames from the last one back and its
 // keyframes from the end. The other one stays 0.
+// `seed` is the seed after zero replacement, from which a format 2 file's
+// child machines take theirs; `starts` counts edge starts, wrapping at 2^32,
+// so a child can tell that its parent started an edge (S9). `children` maps
+// a live layer id to {graph, hash, started, state}; only tickTree
+// (anim-layers.js) fills it.
 export function createMachineState(seed) {
+  const replaced = (seed >>> 0) === 0 ? ZERO_SEED_REPLACEMENT : seed >>> 0;
   return {
     position: {kind: 'unplaced'},
     accumulator: 0,
     request: null,
     loop: true,
-    rng: (seed >>> 0) === 0 ? ZERO_SEED_REPLACEMENT : seed >>> 0,
+    rng: replaced,
     rotations: new Map(),
+    seed: replaced,
+    starts: 0,
+    children: new Map(),
   };
 }
 
-function cloneState(state) {
+// A copy that shares nothing mutable with `state`, children included.
+export function cloneState(state) {
   const rotations = new Map();
   for (const [key, rotation] of state.rotations) rotations.set(key, {last: rotation.last, bag: rotation.bag.slice()});
-  return {...state, position: {...state.position}, rotations};
+  const children = new Map();
+  for (const [layer, child] of state.children) children.set(layer, {...child, state: cloneState(child.state)});
+  return {...state, position: {...state.position}, rotations, children};
 }
 
 const clampInput = (value, min, max) => Number.isNaN(value) ? min : Math.min(max, Math.max(min, value));
@@ -301,19 +364,21 @@ function decide(machine, node) {
 
 function start(machine, edge, reversed) {
   machine.state.position = {kind: 'edge', edge, step: 0, reversed, time: 0};
+  machine.state.starts = (machine.state.starts + 1) >>> 0;
 }
 
 // Rule 7: among neighbours one edge closer to the target, prefer the one whose
-// picked length class is shortest, then the lowest node id.
+// picked length class is shortest, then the lowest node id. Only nodes an
+// edge leads to can be picked, so those are the ones looked at.
 function nextHop(machine, node) {
   const {graph, target} = machine;
   const remaining = distance(graph, node, target);
   if (remaining === null) return null;
   let best = null;
-  for (let neighbour = 0; neighbour < graph.nodes.length; neighbour++) {
-    if (neighbour === node || distance(graph, neighbour, target) !== remaining - 1) continue;
-    const found = transitionClass(machine, node, neighbour);
-    if (!found) continue;
+  for (const transition of graph.transitions[node]) {
+    const neighbour = transition.to;
+    if (distance(graph, neighbour, target) !== remaining - 1) continue;
+    const found = transitionClass(machine, transition);
     const id = graph.nodes[neighbour].id;
     if (!best || found.span < best.span || (found.span === best.span && id < best.id)) {
       best = {span: found.span, id, neighbour, members: found.members};
@@ -326,36 +391,21 @@ function nextHop(machine, node) {
   return {edge, reversed: !(from === node && to === best.neighbour)};
 }
 
-// Rule 8: the length class urgency selects among the edges that can be
-// travelled from `from` to `to`. Returns the class's span (frame count or
-// length) and its members sorted by edge id.
-function transitionClass(machine, from, to) {
-  const {graph} = machine;
-  const edges = [];
-  graph.edges.forEach((edge, index) => {
-    const [a, b] = graph.edgeEnds[index];
-    if ((a === from && b === to) || (edge.bidirectional && a === to && b === from)) edges.push(index);
-  });
-  const lengths = [...new Set(edges.map(edge => span(graph, edge)))].sort((a, b) => a - b);
-  if (lengths.length === 0) return null;
+// Rule 8: the length class urgency selects among the edges of one
+// transition. Returns the class's span (frame count or length) and its
+// members sorted by edge id.
+function transitionClass(machine, transition) {
+  const lengths = transition.spans;
   // Halves round toward the shorter class: ceil(x - 0.5).
   const position = (1 - machine.urgency) * (lengths.length - 1);
   const index = Math.min(Math.max(Math.ceil(position - 0.5), 0), lengths.length - 1);
-  const length = lengths[index];
-  const members = edges
-    .filter(edge => span(graph, edge) === length)
-    .sort((a, b) => graph.edges[a].id - graph.edges[b].id);
-  return {span: length, members};
+  return {span: lengths[index], members: transition.classes[index]};
 }
 
 // Rule 9: rotate among all loops of `node`; urgency does not apply.
 function pickLoop(machine, node) {
-  const {graph} = machine;
-  const loops = [];
-  graph.edgeEnds.forEach(([from, to], index) => { if (from === node && to === node) loops.push(index); });
-  if (loops.length === 0) return null;
-  loops.sort((a, b) => graph.edges[a].id - graph.edges[b].id);
-  return rotate(machine, `L:${node}`, loops);
+  const loops = machine.graph.loops[node];
+  return loops.length === 0 ? null : rotate(machine, `L:${node}`, loops);
 }
 
 // Rule 10. `members` is non-empty and sorted by edge id.
@@ -377,8 +427,15 @@ function rotate(machine, key, members) {
   } else if (rotation.last === null) {
     edge = members[0];
   } else {
+    // The first member after the last one picked, by id.
     const lastId = graph.edges[rotation.last].id;
-    edge = members.find(member => graph.edges[member].id > lastId) ?? members[0];
+    let low = 0, high = members.length;
+    while (low < high) {
+      const middle = (low + high) >>> 1;
+      if (graph.edges[members[middle]].id <= lastId) low = middle + 1;
+      else high = middle;
+    }
+    edge = members[low] ?? members[0];
   }
   rotation.last = edge;
   return edge;

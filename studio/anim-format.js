@@ -5,9 +5,13 @@
 // keep the two in step.
 
 import {checkParameters, checkShape, trackNames, sliderRange, MIN_EDGE_LENGTH, MAX_EDGE_LENGTH, MAX_SHAPES} from './anim-vector.js';
+import {validateLayeredMetadata, MAX_LAYERED_METADATA_BYTES} from './anim-layers.js';
 
 export const MAGIC = 'TGAG';
+// The version this build writes, and format 2 (docs/animation-suite.md 3.1),
+// which it validates but does not open yet.
 export const VERSION = 1;
+export const LAYERED_VERSION = 2;
 export const HEADER_LEN = 20;
 export const MAX_SIDE = 512;
 export const MAX_FRAMES = 4096;
@@ -24,7 +28,8 @@ export const MAX_NAME_LEN = 64;
 // which has no pixel frames.
 export const FORMAT_BYTES = {vector: 0, field: 1, matte: 2, image: 4};
 const FORMAT_NAMES = {0: 'vector', 1: 'field', 2: 'matte', 4: 'image'};
-const metadataLimit = format => format === 'vector' ? MAX_VECTOR_METADATA_BYTES : MAX_METADATA_BYTES;
+export const metadataLimit = (format, version = VERSION) => format === 'vector' ? MAX_VECTOR_METADATA_BYTES
+  : version === LAYERED_VERSION ? MAX_LAYERED_METADATA_BYTES : MAX_METADATA_BYTES;
 const NAME_PATTERN = /^[A-Za-z0-9 _-]*$/;
 
 const fail = message => { throw new Error(message); };
@@ -33,22 +38,115 @@ const fail = message => { throw new Error(message); };
 const integerIn = (value, min, max) => typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max;
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
+// Arrays and objects nest at most this deep in metadata, the root counting
+// as 1: serde_json refuses one level more (docs/animation-suite.md 3.1).
+export const MAX_METADATA_DEPTH = 127;
+export const METADATA_TOO_DEEP = `animation metadata is not valid JSON: arrays and objects nest more than ${MAX_METADATA_DEPTH} deep`;
+export const METADATA_NUMBER_OVERFLOW = 'animation metadata is not valid JSON: a number is too large for a 64-bit float';
+export const METADATA_LONE_SURROGATE = 'animation metadata is not valid JSON: a \\u escape is an unpaired surrogate';
+
+// Parses metadata text as every port does (3.1): the text checks, then
+// JSON.parse, whose own message a syntax error keeps.
+export function parseMetadataText(text) {
+  checkMetadataText(text);
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    return fail(`animation metadata is not valid JSON: ${error.message}`);
+  }
+}
+
+// The metadata text checks of 3.1, as check_metadata_text in
+// src/animgraph.rs: serde_json refuses deep nesting, numbers that overflow
+// f64 and unpaired surrogate escapes, which JSON.parse takes. Over the whole
+// text, nesting fails first, then numbers, then escapes. Outside strings, a
+// number is a maximal run of -+.0123456789eE, and one that parses to an
+// infinite value overflows (a run that does not parse is left to
+// JSON.parse). Inside strings, a \u escape of D800-DBFF must be followed at
+// once by one of DC00-DFFF, and one of DC00-DFFF may not stand alone.
+function checkMetadataText(text) {
+  let depth = 0, overflow = false;
+  const string = {lone: false};
+  for (let index = 0; index < text.length;) {
+    const code = text.charCodeAt(index);
+    if (code === 0x22) {
+      index = skipString(text, index + 1, string);
+      continue;
+    }
+    if (code === 0x5B || code === 0x7B) {
+      if (++depth > MAX_METADATA_DEPTH) fail(METADATA_TOO_DEEP);
+    } else if (code === 0x5D || code === 0x7D) {
+      depth--;
+    } else if (isNumberCode(code)) {
+      const start = index;
+      while (index < text.length && isNumberCode(text.charCodeAt(index))) index++;
+      const token = text.slice(start, index);
+      // Without an exponent, fewer than 309 characters stay below 1e308.
+      if ((token.length >= 309 || /[eE]/.test(token)) && Math.abs(Number(token)) === Infinity) overflow = true;
+      continue;
+    }
+    index++;
+  }
+  if (overflow) fail(METADATA_NUMBER_OVERFLOW);
+  if (string.lone) fail(METADATA_LONE_SURROGATE);
+}
+
+// - + . 0-9 e E
+const isNumberCode = code => code === 0x2D || code === 0x2B || code === 0x2E || (code >= 0x30 && code <= 0x39) || code === 0x65 || code === 0x45;
+
+// Skips a string from just after its opening quote to just after its
+// closing one (or the end of the text), noting an unpaired surrogate escape.
+function skipString(text, index, string) {
+  while (index < text.length) {
+    const code = text.charCodeAt(index);
+    if (code === 0x22) return index + 1;
+    if (code !== 0x5C) {
+      index++;
+      continue;
+    }
+    const unit = unicodeEscape(text, index);
+    if (unit === null) {
+      index += 2;
+    } else if (unit >= 0xD800 && unit <= 0xDBFF) {
+      const next = unicodeEscape(text, index + 6);
+      const low = next !== null && next >= 0xDC00 && next <= 0xDFFF;
+      if (!low) string.lone = true;
+      index += low ? 12 : 6;
+    } else {
+      if (unit >= 0xDC00 && unit <= 0xDFFF) string.lone = true;
+      index += 6;
+    }
+  }
+  return index;
+}
+
+// The code unit of a \uXXXX escape at `index`, or null.
+function unicodeEscape(text, index) {
+  const escape = text.slice(index, index + 6);
+  return /^\\u[0-9A-Fa-f]{4}$/.test(escape) ? parseInt(escape.slice(2), 16) : null;
+}
+
 // A name is optional: the empty string is a node without one.
 export function validNodeName(name) {
   return typeof name === 'string' && name.length <= MAX_NAME_LEN
     && NAME_PATTERN.test(name) && !name.startsWith(' ') && !name.endsWith(' ');
 }
 
-// Reads the fixed header. The total length is checked by decodeAnimation.
+// Reads the fixed header, in the order of docs/animation-suite.md 3.1, with
+// the messages every port shares. The total length is checked by readAnimation.
 export function parseHeader(bytes) {
   if (bytes.length < HEADER_LEN) fail('animation file is shorter than its 20-byte header');
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (String.fromCharCode(...bytes.subarray(0, 4)) !== MAGIC) fail('not an animation graph file (magic is not TGAG)');
   const version = view.getUint16(4, true);
-  if (version !== VERSION) fail(`unsupported animation format version ${version}`);
+  if (version !== VERSION && version !== LAYERED_VERSION) {
+    fail(`unsupported animation format version ${version}${version > LAYERED_VERSION ? '; it was saved by a newer TinyGrain' : ''}`);
+  }
   const format = FORMAT_NAMES[bytes[6]] ?? fail(`unknown animation pixel format ${bytes[6]}`);
+  if (version === LAYERED_VERSION && format === 'vector') fail('vector animations are version 1');
   if (bytes[7] !== 0) fail('animation header reserved byte is not 0');
   const header = {
+    version,
     format,
     width: view.getUint16(8, true),
     height: view.getUint16(10, true),
@@ -61,7 +159,7 @@ export function parseHeader(bytes) {
   if (header.frameCount > MAX_FRAMES) fail(`animation has ${header.frameCount} frames, more than ${MAX_FRAMES}`);
   if (format === 'vector' && header.frameCount !== 0) fail(`a vector animation has no pixel frames, but its header counts ${header.frameCount}`);
   if (frameBytes(header) * header.frameCount > MAX_PIXEL_BYTES) fail('animation pixels exceed 32 MiB');
-  const limit = metadataLimit(format);
+  const limit = metadataLimit(format, version);
   if (header.metadataLength > limit) fail(`animation metadata exceeds ${limit / (1024 * 1024)} MiB`);
   return header;
 }
@@ -72,7 +170,14 @@ export function frameBytes({format, width, height}) {
 
 // Checks parsed metadata against section 3.3. `frameCount` is the pool size;
 // `format` is the header's format, and 'vector' checks vector metadata.
-export function validateMetadata(meta, frameCount, format = 'image') {
+// Version 2 is format 2 metadata (anim-layers.js), whose work bound (R5)
+// needs the canvas: the header's `{width, height}`.
+export function validateMetadata(meta, frameCount, format = 'image', version = VERSION, canvas = {width: 1, height: 1}) {
+  if (version === LAYERED_VERSION) {
+    if (format === 'vector') fail('vector animations are version 1');
+    validateLayeredMetadata(meta, frameCount, format, canvas);
+    return;
+  }
   if (format === 'vector') {
     validateVectorMetadata(meta);
     return;
@@ -223,28 +328,59 @@ const nodesOf = meta => meta.nodes.map(node => ({id: node.id, name: node.name, x
 const nextId = (value, items) => Math.max(Number.isInteger(value) ? value : 0, ...items.map(item => item.id + 1));
 const paletteOf = palette => Array.isArray(palette) ? palette.filter(color => typeof color === 'string') : [];
 
+// Runs every check on a whole file, as parse_file in Rust and validate in
+// animations.py do, and returns its header and parsed metadata. Format 2
+// files pass when valid; only decodeAnimation refuses them.
+export function readAnimation(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const header = parseHeader(bytes);
+  const expected = HEADER_LEN + header.metadataLength + frameBytes(header) * header.frameCount;
+  if (bytes.length !== expected) fail(`animation file is ${bytes.length} bytes, expected ${expected}`);
+  let text;
+  try {
+    // ignoreBOM keeps a leading byte order mark in the text so JSON.parse
+    // rejects it, as serde_json does.
+    text = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(bytes.subarray(HEADER_LEN, HEADER_LEN + header.metadataLength));
+  } catch (error) {
+    fail(`animation metadata is not valid JSON: ${error.message}`);
+  }
+  const meta = parseMetadataText(text);
+  validateMetadata(meta, header.frameCount, header.format, header.version, header);
+  return {header, meta};
+}
+
+// The details a host lists for a file (docs/animation-suite.md 3.14), as
+// _info in animations.py gives them: the header's, the main graph's fps and
+// nodes, the subgraphs, and the parameters of a vector or format 2 file.
+// `meta` is the file's metadata or its editor document, whose fields read the
+// same. Only format 2 has subgraphs: in a format 1 or vector file `graphs` is
+// an unknown key (3.1), which is never read, whatever it holds.
+export function animationInfo(header, meta) {
+  const layered = header.version === LAYERED_VERSION;
+  const info = {format: header.format, width: header.width, height: header.height, frames: header.frameCount, version: header.version};
+  if (header.format !== 'vector') info.fps = meta.fps;
+  info.nodes = meta.nodes.map(({id, name}) => ({id, name}));
+  info.graphs = layered ? (meta.graphs ?? []).map(({id, name}) => ({id, name})) : [];
+  if (header.format === 'vector' || layered) {
+    info.parameters = (meta.parameters ?? []).map(parameter => ({name: parameter.name, default: parameter.default}));
+  }
+  return info;
+}
+
+export const LAYERED_REFUSAL = 'This animation uses format 2, which this editor cannot open yet.';
+
 // Decodes a file into the editor document. Frame ids are the pool indices;
 // every pool frame is kept, referenced or not. Image frames are
 // Uint8ClampedArray so they can back an ImageData directly. A pixel file
 // decodes through docFromV1Metadata. A vector file decodes to {format:
 // 'vector', width, height, parameters, nodes, edges with length and shapes,
-// nextNodeId, nextEdgeId, palette, pixels: empty Map}.
+// nextNodeId, nextEdgeId, palette, pixels: empty Map}. A valid format 2 file
+// is refused (M4); an invalid one gives its own error first.
 export function decodeAnimation(input) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
-  const header = parseHeader(bytes);
+  const {header, meta} = readAnimation(bytes);
+  if (header.version === LAYERED_VERSION) fail(LAYERED_REFUSAL);
   const size = frameBytes(header);
-  const expected = HEADER_LEN + header.metadataLength + size * header.frameCount;
-  if (bytes.length !== expected) fail(`animation file is ${bytes.length} bytes, expected ${expected}`);
-  let meta;
-  try {
-    // ignoreBOM keeps a leading byte order mark in the text so JSON.parse
-    // rejects it, as serde_json does.
-    const text = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}).decode(bytes.subarray(HEADER_LEN, HEADER_LEN + header.metadataLength));
-    meta = JSON.parse(text);
-  } catch (error) {
-    fail(`animation metadata is not valid JSON: ${error.message}`);
-  }
-  validateMetadata(meta, header.frameCount, header.format);
   const Pixels = header.format === 'image' ? Uint8ClampedArray : Uint8Array;
   const pixels = new Map();
   const start = HEADER_LEN + header.metadataLength;
@@ -370,7 +506,7 @@ export function encodeAnimation(doc) {
   validateMetadata(meta, pool.size);
   const size = frameBytes(doc);
   if (size * pool.size > MAX_PIXEL_BYTES) fail('animation pixels exceed 32 MiB');
-  const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
+  const metaBytes = metadataBytes(meta);
   if (metaBytes.length > MAX_METADATA_BYTES) fail('animation metadata exceeds 1 MiB');
   const out = container(doc, formatByte, pool.size, metaBytes, size * pool.size);
   const start = HEADER_LEN + metaBytes.length;
@@ -442,9 +578,18 @@ function encodeVector(doc) {
     palette: doc.palette ?? [],
   };
   validateMetadata(meta, 0, 'vector');
-  const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
+  const metaBytes = metadataBytes(meta);
   if (metaBytes.length > MAX_VECTOR_METADATA_BYTES) fail('animation metadata exceeds 8 MiB');
   return container(doc, FORMAT_BYTES.vector, 0, metaBytes, 0);
+}
+
+// The metadata text of a file, which passes the text checks every reader
+// runs (3.1): JSON.stringify writes an unpaired surrogate of an editor-only
+// string as an escape that no port reads back.
+function metadataBytes(meta) {
+  const text = JSON.stringify(meta);
+  checkMetadataText(text);
+  return new TextEncoder().encode(text);
 }
 
 // The header and metadata, followed by `pixelBytes` zero bytes for the caller

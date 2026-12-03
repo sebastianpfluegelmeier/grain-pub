@@ -27,7 +27,7 @@
 // so deleting or renaming an animation leaves its entry behind as a
 // tombstone, and the editor's requests never touch them.
 
-import {decodeAnimation} from '../anim-format.js';
+import {decodeAnimation, parseHeader, animationInfo} from '../anim-format.js';
 import {checkAnimationName, validAnimationName, uniqueName, EXTENSION} from '../anim-model.js';
 
 // One fixed folder.
@@ -47,10 +47,9 @@ export function newRevision() {
   return [...words].map(word => word.toString(16).padStart(8, '0')).join('');
 }
 
-function infoOf(doc) {
-  return {format: doc.format, width: doc.width, height: doc.height, frames: doc.pixels.size, fps: doc.fps,
-    nodes: doc.nodes.map(({id, name}) => ({id, name}))};
-}
+// The list's details of a file that decoded to `doc` (docs/animation-suite.md
+// 3.14). Decoding keeps every pool frame, so the header counts the frames.
+const infoOf = (bytes, doc) => animationInfo(parseHeader(bytes), doc);
 function itemOf(meta) {
   return {folder: FOLDER.id, library: FOLDER.name, path: meta.path, name: meta.name, revision: meta.revision, ...meta.info};
 }
@@ -104,7 +103,7 @@ export function createStore(backend, {now = () => Date.now()} = {}) {
         throw failure(409, 'Animation changed on disk; reload it or overwrite it.');
       }
       const name = existing?.meta.name ?? stemOf(path);
-      return {writes: [{path, record: {meta: {path, name, revision, info: infoOf(doc), modified: now()}, bytes}}], result: {revision}};
+      return {writes: [{path, record: {meta: {path, name, revision, info: infoOf(bytes, doc), modified: now()}, bytes}}], result: {revision}};
     });
   }
   // Rename and duplicate: the target is "<name>.grainanim" next to the source.
@@ -192,7 +191,7 @@ export function createStore(backend, {now = () => Date.now()} = {}) {
         if ((existing?.meta.revision ?? null) !== expected) return {result: null};
         const target = found ?? path, name = existing?.meta.name ?? stemOf(path);
         return {
-          writes: [{path: target, record: {meta: {path: target, name, revision, info: infoOf(doc), modified: now()}, bytes: copy}}],
+          writes: [{path: target, record: {meta: {path: target, name, revision, info: infoOf(copy, doc), modified: now()}, bytes: copy}}],
           syncWrites: [{key, entry: {key, path: target, rev, revision}}],
           result: {path: target, revision},
         };
