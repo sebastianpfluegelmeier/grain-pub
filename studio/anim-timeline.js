@@ -7,8 +7,7 @@
 // it, except Tween, which the canvas runs.
 
 import {setFps, neighbourEdges, onionGhosts, edgeById, celsOf, nodeById, nodeLabel, isLoop, layerById, graphOfEdge, tweenSpan, MAX_FPS} from './anim-model.js';
-import {MAX_EDGE_FRAMES} from './anim-format.js';
-import {newDrawingAt, useDrawing, makeUnique, linkToPrevious, holdBy, splitHold, insertSteps, copyCels, pasteCels, repeatBlock, retimeSteps,
+import {newDrawingAt, useDrawing, makeUnique, linkToPrevious, holdBy, splitHold, insertSteps, deleteSteps, copyCels, pasteCels, repeatBlock, retimeSteps,
   reverseSteps, runAt, drawingUses, drawingNumbers, drawingChoices, REPEAT_MODES} from './anim-cels.js';
 import {createDopeSheet, TOUCH_HOLD_MS} from './anim-dopesheet.js';
 import {GHOST_MODES, TWEEN_MODES} from './anim-paint.js';
@@ -20,9 +19,37 @@ export const MAX_GHOSTS = 3;
 export const ONION_OPACITY = {min: 10, max: 100, step: 10};
 const text = value => String(value).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 const TEXT_TARGETS = 'input,textarea,select,[contenteditable],dialog';
+const now = () => globalThis.performance?.now() ?? Date.now();
 // The buttons that open a popover toggle it, so a press on them is not a
 // press outside it.
 const POPOVER_BUTTONS = '[data-cel-menu],[data-more-menu],[data-onion-menu]';
+
+// Brings the children of `node` in line with those of `next`, keeping the
+// nodes that stay: the same tag and data-focus, in the same place. The bar
+// re-renders between a press and its click (a popover closing, a playback
+// step), and a button that was replaced in between gets no click. Fields
+// are always replaced, so they show the value they are rendered with. A
+// number field keeps the − and + buttons the view gave it (anim-view.js):
+// only the field inside them is replaced, so the bar never shows for a
+// moment without them, one row instead of two, while a popover is placed.
+function patch(node, next) {
+  const fresh = [...next.childNodes];
+  fresh.forEach((child, index) => {
+    const current = node.childNodes[index], field = current?.matches?.('.anim-stepper') && current.querySelector('input');
+    if (!current) node.append(child);
+    else if (field && child.nodeName === 'INPUT' && field.getAttribute('data-focus') === child.getAttribute('data-focus')) { child.dataset.stepped = '';field.replaceWith(child); }
+    else if (!keeps(current, child)) current.replaceWith(child);
+    else if (child.nodeType !== 1) { if (current.nodeValue !== child.nodeValue) current.nodeValue = child.nodeValue; }
+    else {
+      for (const name of current.getAttributeNames()) if (!child.hasAttribute(name)) current.removeAttribute(name);
+      for (const name of child.getAttributeNames()) if (current.getAttribute(name) !== child.getAttribute(name)) current.setAttribute(name, child.getAttribute(name));
+      patch(current, child);
+    }
+  });
+  while (node.childNodes.length > fresh.length) node.lastChild.remove();
+}
+const keeps = (a, b) => a.nodeType === b.nodeType && a.nodeName === b.nodeName
+  && (a.nodeType !== 1 || (a.getAttribute('data-focus') === b.getAttribute('data-focus') && !/^(INPUT|SELECT|TEXTAREA)$/.test(a.nodeName)));
 
 // `onGhostsChange()` runs when the onion skin settings change, so the canvas
 // redraws; `onError(error)` reports an edit the document refused;
@@ -70,7 +97,7 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
   const editable = () => Boolean(doc()) && !session.readOnly && !previewing;
 
   const sheet = createDopeSheet({parent: $('[data-sheet-host]'), session, storage, editable, playing: () => Boolean(playing),
-    pinned: () => pinned, onMenu: ({x, y}) => openPopover('cel', {x, y}), onStop: () => stop(), onChange: () => renderBar(), onError});
+    pinned: () => pinned, onMenu: ({x, y}) => openPopover('cel', {x, y}), onStop: () => stop(), onChange: () => { renderBar();renderPopover(); }, onError});
 
   // Onion skin ------------------------------------------------------------------------
 
@@ -147,20 +174,30 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
   // Playback of the edge alone ---------------------------------------------------------
 
   // With Loop range on and several steps selected, only those play, over
-  // and over; otherwise the whole edge loops.
+  // and over; otherwise the whole edge loops. The steps keep to a clock, so
+  // the time a step takes to show comes off the wait for the next one
+  // instead of adding to it, and when it takes longer than the interval the
+  // next step follows at once. A step whose timer comes more than an
+  // interval late (the page was in the background) starts the clock again,
+  // so the steps never catch up in a burst. None is skipped.
   function play() {
     const edge = activeEdge();
     if (!edge || playing || previewing) return;
     playEdge = edge.id;
+    let due = now() + 1000 / doc().fps;
     const step = () => {
       const current = activeEdge();
       if (!current || current.id !== playEdge) { stop();return; }
+      const interval = 1000 / doc().fps;
+      if (now() - due > interval) due = now();
       const range = loopRange ? sheet.selection : null, index = frame().index;
       if (range && range.end > range.start) session.selectFrame(index < range.start || index >= range.end ? range.start : index + 1);
       else session.selectFrame((index + 1) % current.steps);
-      playing = setTimeout(step, 1000 / doc().fps);
+      const time = now();
+      due = Math.max(due + interval, time);
+      playing = setTimeout(step, due - time);
     };
-    playing = setTimeout(step, 1000 / doc().fps);
+    playing = setTimeout(step, due - now());
     render();
   }
   function stop() {
@@ -218,11 +255,12 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
   // After the selection, on the selected rows when there are as many as the
   // clip has, otherwise on the rows it was copied from. In another
   // animation the drawings are copied into it.
+  const pasteLayers = selection => { const rows = drawingLayers(selection.layers);return rows.length === clip.layers.length ? rows : clip.layers; };
+  const pasteEdit = selection => pasteCels(doc(), selection.edge, selection.end + 1, clip.cels, {layers: pasteLayers(selection)});
   function paste() {
     const selection = sheet.selection;
     if (!selection || !clip) return;
-    const rows = drawingLayers(selection.layers), layers = rows.length === clip.layers.length ? rows : clip.layers;
-    sheet.record(() => pasteCels(doc(), selection.edge, selection.end + 1, clip.cels, {layers}));
+    sheet.record(() => pasteEdit(selection));
   }
   function reverse() {
     const [a, b] = block();
@@ -236,12 +274,13 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     sheet.record(() => retimeSteps(doc(), frame().edge, a, b, factor), {current});
   }
   // The selected steps of the selected drawing rows over the steps after
-  // them, up to `repeat.until` or the end of the edge.
-  function repeatSelected() {
-    const {start, end, layers} = sheet.selection, edge = activeEdge();
-    const until = repeat.until === null ? edge.steps - 1 : Math.max(end + 1, Math.min(edge.steps - 1, repeat.until));
-    sheet.record(() => repeatBlock(doc(), edge.id, start, end, {mode: repeat.mode, until, layers: drawingLayers(layers)}));
+  // them, up to `until` (default `repeat.until`, null for the end of the edge).
+  function repeatEdit(selection, until = repeat.until) {
+    const {start, end, layers} = selection, edge = activeEdge();
+    const last = until === null ? edge.steps - 1 : Math.max(end + 1, Math.min(edge.steps - 1, until));
+    return repeatBlock(doc(), edge.id, start, end, {mode: repeat.mode, until: last, layers: drawingLayers(layers)});
   }
+  const repeatSelected = () => sheet.record(() => repeatEdit(sheet.selection));
   // Tween is the canvas's: it reads the selection mask and reports there.
   function tween(mode) {
     stop();
@@ -282,7 +321,7 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
   }
   const fpsField = () => `<label class="anim-fps" title="Drawings per second at rate 1">Drawings / s<input data-fps data-focus="fps" type="number" min="1" max="${MAX_FPS}" step="1" value="${doc().fps}" ${session.readOnly ? 'disabled' : ''}></label>`;
   const toggle = (data, on, symbol, label, title) => `<button class="anim-icon-button" data-${data} data-focus="${data}" aria-pressed="${on}" aria-label="${label}" title="${title}">${icon(symbol)}</button>`;
-  const opener = (data, kind, symbol, label, title, enabled = true) => `<button class="anim-icon-button" data-${data} data-focus="${data}" aria-haspopup="${kind === 'cel' ? 'menu' : 'true'}" aria-expanded="${popover?.kind === kind}" aria-label="${label}" title="${title}" ${enabled ? '' : 'disabled'}>${icon(symbol)}</button>`;
+  const opener = (data, kind, symbol, label, title, enabled = true, extra = '') => `<button class="anim-icon-button" data-${data} data-focus="${data}" aria-haspopup="${kind === 'cel' ? 'menu' : 'true'}" aria-expanded="${popover?.kind === kind}" aria-label="${label}" title="${title}" ${enabled ? '' : 'disabled'} ${extra}>${icon(symbol)}</button>`;
   // The controls that Compact moves into More.
   function moreControls() {
     const [low, high] = sheet.zoomLimits, cell = sheet.cell;
@@ -318,12 +357,22 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
       : `<button class="anim-readout" data-readout data-focus="readout" aria-label="Step ${f.index + 1} of ${count}" title="Go to a step">${f.index + 1} / ${count}</button>`;
     const onionGroup = `<span class="anim-onion">${toggle('onion', onion.on, 'onion', 'Onion skin', 'Onion skin: show ghosts of neighbouring drawings (O)')}${opener('onion-menu', 'onion', 'sliders-horizontal', 'Onion skin settings', 'Ghosts, neighbouring edges and pins')}</span>`;
     const cel = opener('cel-menu', 'cel', 'dots-three-vertical', 'Cel menu', 'Cel menu: edits of the selected cels (also a long press or a right-click on them)', editable());
-    if (compact) bar.innerHTML = [transport, readout, onionGroup, cel, opener('more-menu', 'more', 'dots-three', 'More', 'Drawings per second, Loop range, Range, zoom and Full')].join('');
+    let items;
+    if (compact) {
+      // Range and Loop range stay on until turned off, so More is marked
+      // while either is on: they change what a tap and Play do.
+      const on = [loopRange && 'Loop range', sheet.range && 'Range'].filter(Boolean).join(' and ');
+      const more = opener('more-menu', 'more', 'dots-three', on ? `More, ${on} on` : 'More', `Drawings per second, Loop range, Range, zoom and Full${on ? ` (${on} on)` : ''}`, true, on ? 'data-on' : '');
+      items = [transport, readout, onionGroup, cel, more];
+    }
     else {
       const [fps, loop, range, zoom, mode] = moreControls();
-      bar.innerHTML = [transport, readout, fps, onionGroup, loop, range, cel, zoom, mode].join('');
+      items = [transport, readout, fps, onionGroup, loop, range, cel, zoom, mode];
     }
-    if (focus) bar.querySelector(`[data-focus="${focus}"]`)?.focus({preventScroll: true});
+    const next = document.createElement('div');
+    next.innerHTML = items.join('');
+    patch(bar, next);
+    if (focus && !bar.contains(document.activeElement)) bar.querySelector(`[data-focus="${focus}"]`)?.focus({preventScroll: true});
   }
   function render() {
     sheet.render();
@@ -338,36 +387,38 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     if (kind === 'onion') return onionContent();
     if (kind === 'use') return useContent(edge, f);
     if (kind === 'repeat') return repeatContent(edge, selection);
-    const can = editable(), layer = layerById(graphOfEdge(doc(), edge.id), sheet.layer), drawing = layer?.kind === 'drawing';
-    const run = drawing ? runAt(doc(), edge.id, f.index, {layer: layer.id}) : null, length = run ? run.end - run.start + 1 : 0, drawn = run !== null && run.id !== null;
-    const places = drawn ? (drawingUses(doc()).get(run.id)?.length ?? 1) - 1 : 0;
-    const previous = drawn && run.start > 0 ? runAt(doc(), edge.id, run.start - 1, {layer: layer.id}) : null;
-    const item = (data, label, enabled, title = '') => `<button role="menuitem" data-${data} ${title ? `title="${title}"` : ''} ${can && enabled ? '' : 'disabled'}>${label}</button>`;
+    const can = editable(), d = doc(), layer = sheet.layer, drawing = layerById(graphOfEdge(d, edge.id), layer)?.kind === 'drawing';
+    const run = drawing ? runAt(d, edge.id, f.index, {layer}) : null, places = run?.id != null ? (drawingUses(d).get(run.id)?.length ?? 1) - 1 : 0;
     const steps = selection.end - selection.start + 1, count = steps === 1 ? 'step' : `${steps} steps`, rows = drawingLayers(selection.layers);
-    const whole = steps === 1, span = whole ? edge.steps : steps, which = whole ? 'every step of the edge' : 'the selected steps';
-    let tweenable = false, tweenTitle = '';
-    if (onTween) {
-      try { tweenSpan(doc(), edge.id, f.index);tweenable = true; } catch (error) { tweenTitle = error.message; }
-    }
+    const whole = steps === 1, [a, b] = whole ? [0, edge.steps - 1] : [selection.start, selection.end], which = whole ? 'every step of the edge' : 'the selected steps';
+    // Each item makes its edit, which the document refuses up front when it
+    // would, so a refused item is disabled with the reason as its title.
+    // Nothing is planned while the document cannot change.
+    const refusal = make => {
+      if (!can) return null;
+      try { make();return null; } catch (error) { return error.message; }
+    };
+    const item = (data, label, refused, title) => `<button role="menuitem" data-${data} title="${text(refused ?? title)}" ${can && refused === null ? '' : 'disabled'}>${label}</button>`;
+    const here = (make, options = {}) => refusal(() => make(d, edge.id, f.index, {layer, ...options}));
     return [
-      item('new-drawing', 'New drawing here', drawing, 'A new blank drawing from this step to the end of the hold'),
-      item('add-frame', 'New drawing after', drawing && edge.steps < MAX_EDGE_FRAMES, 'A new blank drawing on a new step after the hold; the other layers hold (N)'),
-      item('use-drawing-menu', 'Use drawing…', drawing, 'Show a drawing of this animation here, picked from thumbnails'),
-      item('make-unique', 'Make unique', places > 0, places > 0 ? `Give this hold its own copy of the drawing, which is also shown at ${places} other place${places === 1 ? '' : 's'}` : 'This drawing is shown only here'),
-      item('split-hold', 'Split hold', drawn && f.index > run.start, 'A copy of this drawing from this step to the end of the hold'),
-      item('link-previous', 'Link to previous', previous !== null && previous.id !== null, previous ? 'Show the drawing before this hold here too, so the two holds become one' : 'Nothing comes before this hold'),
-      item('hold="1"', 'Hold +1', drawing && edge.steps < MAX_EDGE_FRAMES, 'Show this drawing one step longer; the other layers hold'),
-      item('hold="-1"', 'Hold −1', length > 1, 'Show this drawing one step shorter'),
-      item('insert-steps', `Insert ${count}`, edge.steps + steps <= MAX_EDGE_FRAMES, `Insert ${count} after the selection on every layer; each layer holds its cel there`),
-      item('delete-frame', `Delete ${count}`, steps < edge.steps, steps < edge.steps ? 'Delete the selected steps from every layer' : 'An edge keeps at least one step'),
-      item('copy-frames', 'Copy', rows.length > 0, 'Copy the selected cels'),
-      item('paste-frames', 'Paste', clip !== null, clip ? 'Paste the copied cels after the selection; the other layers hold' : 'Nothing copied yet'),
-      item('repeat', 'Repeat…', rows.length > 0 && selection.end < edge.steps - 1, selection.end < edge.steps - 1 ? 'Repeat the selected steps over the steps after them, as a loop or back and forth' : 'Select steps with steps after them to fill'),
-      item('reverse-frames', 'Reverse', edge.steps > 1, `Play ${which} backwards`),
-      item('retime="2"', 'Retime ×2', edge.steps + span <= MAX_EDGE_FRAMES, `Show ${which} twice as long, on every layer`),
-      item('retime="0.5"', 'Retime ×½', span > 1, `Keep every other one of ${which}, on every layer`),
-      ...(onTween ? TWEEN_MODES.map(mode => item(`tween="${mode}"`, `Tween: ${mode}`, tweenable, tweenable
-        ? `Fill the blank drawings after this hold up to the next drawn one, ${mode === 'dissolve' ? 'flipping whole pixels' : 'mixing every channel'}` : text(tweenTitle))) : []),
+      item('new-drawing', 'New drawing here', here(newDrawingAt), 'A new blank drawing from this step to the end of the hold'),
+      item('add-frame', 'New drawing after', here(newDrawingAt, {mode: 'insert'}), 'A new blank drawing on a new step after the hold; the other layers hold (N)'),
+      item('use-drawing-menu', 'Use drawing…', refusal(() => drawingChoices(d, edge.id, {layer})), 'Show a drawing of this animation here, picked from thumbnails'),
+      item('make-unique', 'Make unique', here(makeUnique), `Give this hold its own copy of the drawing, which is also shown at ${places} other place${places === 1 ? '' : 's'}`),
+      item('split-hold', 'Split hold', here(splitHold), 'A copy of this drawing from this step to the end of the hold'),
+      item('link-previous', 'Link to previous', here(linkToPrevious), 'Show the drawing before this hold here too, so the two holds become one'),
+      item('hold="1"', 'Hold +1', refusal(() => holdBy(d, edge.id, f.index, 1, {layer})), 'Show this drawing one step longer; the other layers hold'),
+      item('hold="-1"', 'Hold −1', refusal(() => holdBy(d, edge.id, f.index, -1, {layer})), 'Show this drawing one step shorter'),
+      item('insert-steps', `Insert ${count}`, refusal(() => insertSteps(d, edge.id, selection.end + 1, steps)), `Insert ${count} after the selection on every layer; each layer holds its cel there`),
+      item('delete-frame', `Delete ${count}`, refusal(() => deleteSteps(d, edge.id, selection.start, selection.end)), 'Delete the selected steps from every layer'),
+      item('copy-frames', 'Copy', refusal(() => copyCels(d, edge.id, selection.start, selection.end, {layers: rows})), 'Copy the selected cels'),
+      item('paste-frames', 'Paste', clip ? refusal(() => pasteEdit(selection)) : 'Nothing copied yet', 'Paste the copied cels after the selection; the other layers hold'),
+      item('repeat', 'Repeat…', refusal(() => repeatEdit(selection, null)), 'Repeat the selected steps over the steps after them, as a loop or back and forth'),
+      item('reverse-frames', 'Reverse', refusal(() => reverseSteps(d, edge.id, a, b)), `Play ${which} backwards`),
+      item('retime="2"', 'Retime ×2', refusal(() => retimeSteps(d, edge.id, a, b, 2)), `Show ${which} twice as long, on every layer`),
+      item('retime="0.5"', 'Retime ×½', refusal(() => retimeSteps(d, edge.id, a, b, 1 / 2)), `Keep every other one of ${which}, on every layer`),
+      ...(onTween ? TWEEN_MODES.map(mode => item(`tween="${mode}"`, `Tween: ${mode}`, refusal(() => tweenSpan(d, edge.id, f.index)),
+        `Fill the blank drawings after this hold up to the next drawn one, ${mode === 'dissolve' ? 'flipping whole pixels' : 'mixing every channel'}`)) : []),
     ].join('');
   }
   function onionContent() {
@@ -426,7 +477,7 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
   function closePopover() {
     if (!popover) return;
     popover = null;
-    pop.hidden = true;pop.replaceChildren();
+    pop.hidden = true;pop.replaceChildren();delete pop.dataset.kind;
     renderBar();
   }
   const togglePopover = (kind, anchor) => popover?.kind === kind ? closePopover() : openPopover(kind, {anchor});
@@ -441,7 +492,10 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     pop.setAttribute('aria-label', {cel: 'Cel menu', use: 'Use drawing', repeat: 'Repeat', onion: 'Onion skin settings', more: 'More'}[kind]);
     pop.innerHTML = popoverContent(kind);
     if (kind === 'use') for (const canvas of pop.querySelectorAll('[data-use-thumb]')) copyThumbnail(canvas, sheet.thumbnail(Number(canvas.dataset.useThumb)));
-    const part = parent.getBoundingClientRect(), anchor = popover.anchor && bar.querySelector(`[data-focus="${popover.anchor}"]`)?.getBoundingClientRect();
+    const button = popover.anchor && bar.querySelector(`[data-focus="${popover.anchor}"]`);
+    // The bar button it opened from is gone (Full has no More), so it closes.
+    if (popover.anchor && !button) { closePopover();return; }
+    const part = parent.getBoundingClientRect(), anchor = button?.getBoundingClientRect();
     const x = anchor ? anchor.left : popover.x, y = anchor ? anchor.top : popover.y;
     pop.style.left = Math.max(0, Math.min(x - part.left, part.width - pop.offsetWidth)) + 'px';
     pop.style.bottom = Math.max(0, part.bottom - y + 4) + 'px';
@@ -452,18 +506,27 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     canvas.width = source.width;canvas.height = source.height;
     try { canvas.getContext?.('2d')?.drawImage(source, 0, 0); } catch {}
   }
+  // A press outside closes the open popover. On the stage it does nothing
+  // else, so the tap that dismisses a menu never paints, fills or selects.
+  // A press outside the readout's field closes it too; one in the bar does
+  // that with its click, as the field is wider than the readout and the
+  // buttons after it would move away under the press.
   const outside = event => {
-    if (popover && !pop.contains(event.target) && !event.target.closest?.(POPOVER_BUTTONS)) closePopover();
-    if (readoutOpen && !event.target.closest?.('.anim-readout-field')) { readoutOpen = false;renderBar(); }
+    if (popover && !pop.contains(event.target) && !event.target.closest?.(POPOVER_BUTTONS)) {
+      closePopover();
+      if (event.target.closest?.('[data-stage]')) { event.preventDefault();event.stopPropagation(); }
+    }
+    if (readoutOpen && !event.target.closest?.('.anim-readout-field') && !bar.contains(event.target)) { readoutOpen = false;renderBar(); }
   };
   document.addEventListener('pointerdown', outside, true);
 
   // Events ---------------------------------------------------------------------------------
 
-  // While an edge plays, every step rebuilds the bar, so a button is usually
-  // replaced between press and release and no click reaches it. During
-  // playback a press therefore acts at once and the click that may follow is
-  // dropped. Keyboard clicks (detail 0) always go through.
+  // While an edge plays, a press acts at once, so Pause stops on the step
+  // that showed when it was pressed and a step button acts even if the steps
+  // reach the end of the edge (which disables it) before the release; the
+  // click that may follow is dropped. Keyboard clicks (detail 0) always go
+  // through.
   let pressed = false;
   bar.addEventListener('pointerdown', event => {
     pressed = false;
@@ -474,9 +537,11 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
   });
   bar.addEventListener('click', event => {
     const button = event.target.closest('button');
-    if (pressed && event.detail) { pressed = false;return; }
-    if (!button || button.disabled) return;
-    act(button);
+    // The readout's field closes first, so a popover that the click opens
+    // finds its bar button where it stays; the patched bar keeps the button.
+    if (readoutOpen && !event.target.closest('.anim-readout-field')) { readoutOpen = false;renderBar(); }
+    if (pressed && event.detail) pressed = false;
+    else if (button && !button.disabled) act(button);
   });
   pop.addEventListener('keydown', event => {
     if (event.key !== 'Escape') return;

@@ -85,6 +85,8 @@ main.full-height-layout > #animation-view { grid-row: 1 / -1; grid-column: 1 / -
 #animation-view .anim-icon-button { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 32px; min-width: 32px; height: 32px; padding: 7px; border: 0; border-bottom: 1px solid transparent; color: var(--muted); background: transparent; }
 #animation-view .anim-icon-button:hover:not(:disabled) { color: var(--text); background: transparent; border-bottom-color: transparent; }
 #animation-view .anim-icon-button[aria-pressed="true"] { color: var(--text); border-bottom-color: var(--accent); }
+/* More in Compact while Range or Loop range, which it holds, is on. */
+#animation-view .anim-icon-button[data-more-menu][data-on] { color: var(--text); border-bottom-color: var(--accent); }
 #animation-view .anim-icon-button.danger:hover:not(:disabled) { color: var(--error-text); }
 /* A toggle with two symbols shows the second one while it is on. */
 .anim-icon-toggle .ui-icon + .ui-icon, .anim-icon-toggle[aria-pressed="true"] .ui-icon:first-child { display: none; }
@@ -433,8 +435,9 @@ label.anim-property { flex-direction: row; color: var(--text); }
 .anim-popover { position: absolute; z-index: 20; display: flex; flex-direction: column; align-items: stretch; gap: 8px; min-width: 176px; max-width: min(420px, 100%); max-height: 60vh; overflow: auto; padding: 8px 12px; border: 1px dotted var(--line); background: var(--bg); }
 .anim-popover[hidden] { display: none; }
 /* The cel menu has two columns, pairs side by side, so it stays short enough
-   to open above the dope sheet on a tablet on its side. */
-.anim-popover[data-kind="cel"] { display: grid; grid-template-columns: repeat(2, auto); gap: 0; padding: 4px 0; }
+   to open above the dope sheet on a tablet on its side. Without :not([hidden])
+   this rule would outrank the one above and keep a closed menu on screen. */
+.anim-popover[data-kind="cel"]:not([hidden]) { display: grid; grid-template-columns: repeat(2, auto); gap: 0; padding: 4px 0; }
 .anim-popover [role="menuitem"] { padding: 6px 12px; border: 0; color: var(--text); background: transparent; font-size: 12px; text-align: left; white-space: nowrap; }
 .anim-popover [role="menuitem"]:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 8%, transparent); }
 .anim-popover .anim-popover-row { flex-wrap: wrap; gap: 8px 12px; }
@@ -496,7 +499,12 @@ label.anim-property { flex-direction: row; color: var(--text); }
 .anim-sheet-handle { position: absolute; z-index: 1; left: calc(var(--header) + var(--e) * var(--cell) - var(--handle) / 2); width: var(--handle); top: calc(var(--ruler) + var(--r) * var(--row)); height: var(--row); cursor: ew-resize; touch-action: none; }
 .anim-sheet-handle::after { content: ""; position: absolute; left: 50%; top: 22%; bottom: 22%; width: 4px; margin-left: -2px; background: var(--accent); }
 /* The dope sheet's border sets the cap of Full; Compact and the keyframe timeline have none. */
-.anim-divider[data-resize="timeline"] { grid-column: 1 / -1; grid-row: 2; cursor: row-resize; }
+.anim-divider[data-resize="timeline"] { grid-column: 1 / -1; grid-row: 2; cursor: row-resize; position: relative; z-index: 2; }
+/* On a touch screen the 8 px row is too thin for a finger: the hit area
+   reaches 6 px above and below it, 20 px as the portrait graph divider. */
+@media (pointer: coarse) {
+  .anim-divider[data-resize="timeline"]::before { content: ""; position: absolute; left: 0; right: 0; top: -6px; bottom: -6px; touch-action: none; }
+}
 .anim-divider[data-resize="timeline"]:hover::after { content: ""; position: absolute; background: var(--line); left: 45%; right: 45%; top: 3px; height: 2px; }
 #animation-view:has(#anim-timeline:is([hidden], .compact)) .anim-divider[data-resize="timeline"] { display: none; }
 

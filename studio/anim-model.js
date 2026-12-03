@@ -168,6 +168,7 @@ export function recordEdit(history, doc, change, {frames = [], before = new Map(
     for (const [id, data] of pixelsBefore) restoreFrame(doc, id, data);
     throw error;
   }
+  noteFrames(doc, frames);
   const metadataAfter = snapshot();
   const changedFrames = new Map();
   for (const [id, data] of pixelsBefore) {
@@ -432,9 +433,24 @@ export function poolSize(doc) {
   return poolOrder(doc).length;
 }
 
-// One above every frame id in use or kept for undo.
+// The lowest frame id each document has never shown, kept outside the
+// undo history so that undo never lowers it (noteFrames).
+const issuedIds = new WeakMap();
+
+// Raises the document's lowest unused frame id past the given ids that
+// exist now. recordEdit calls it for the frames of every edit, the only
+// ids an undo can free.
+function noteFrames(doc, ids) {
+  let next = issuedIds.get(doc) ?? 0;
+  for (const id of ids) if (doc.pixels.has(id)) next = Math.max(next, id + 1);
+  issuedIds.set(doc, next);
+}
+
+// One above every frame id in use, kept for undo, or freed by an undo: an
+// id that once showed a drawing is never given to another one in the same
+// document, so a copied clip that names it still means that drawing.
 export function newFrameId(doc) {
-  let next = 0;
+  let next = issuedIds.get(doc) ?? 0;
   for (const id of doc.pixels.keys()) next = Math.max(next, id + 1);
   for (const id of poolOrder(doc)) next = Math.max(next, id + 1);
   return next;
@@ -758,11 +774,11 @@ export function tweenSpan(doc, edgeId, index, {layer} = {}) {
     const data = doc.pixels.get(cels[position]);
     return data && !isBlank(doc.format, data);
   };
-  if (!drawn(index)) fail('Tween starts from a drawn frame');
+  if (!drawn(index)) fail('Tween starts from a drawing that is not blank');
   let start = index, end = -1;
   while (start + 1 < edge.steps && cels[start + 1] === cels[index]) start++;
   for (let position = start + 1; position < edge.steps; position++) if (drawn(position)) { end = position;break; }
-  if (end < 0 || end === start + 1) fail('Tween needs blank frames before the next drawn frame');
+  if (end < 0 || end === start + 1) fail('Tween needs blank drawings before the next drawn one');
   return {start, end, ids: [...new Set(cels.slice(start + 1, end).filter(id => id !== null))]};
 }
 

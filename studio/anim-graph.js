@@ -43,7 +43,7 @@ const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
 const isVectorEdge = edge => Array.isArray(edge.shapes);
 const seconds = value => String(Math.round(value * 1000) / 1000);
 // How long an edge is: its frame count, or its length in seconds.
-const spanLabel = edge => isVectorEdge(edge) ? `${seconds(edge.length)} s` : plural(edge.steps, 'frame');
+const spanLabel = edge => isVectorEdge(edge) ? `${seconds(edge.length)} s` : plural(edge.steps, 'step');
 let instances = 0;
 
 // `onPlayGraph()` runs when the Play graph toggle is pressed; the preview
@@ -489,11 +489,11 @@ export function createAnimationGraph({parent, details, session, confirm: ask = m
       </section>`;
     } else if (selected?.kind === 'edge') {
       const edge = edgeById(d, selected.id), loop = isLoop(edge), vectorEdge = isVectorEdge(edge);
-      // A vector edge shows its length as a field in seconds; a pixel edge its frame count.
+      // A vector edge shows its length as a field in seconds; a pixel edge its step count.
       const span = vectorEdge
         ? `<label class="anim-detail-length" title="How long the edge plays at rate 1. Shortening it drops the keyframes after its new end.">Length · s<input type="number" data-edge-length data-focus="length" min="${MIN_EDGE_LENGTH}" max="${MAX_EDGE_LENGTH}" step="0.05" value="${seconds(edge.length)}" ${disabled}></label>`
         : `<p class="anim-detail-note" data-frame-count>${spanLabel(edge)}</p>`;
-      const content = vectorEdge ? 'shapes' : 'frames';
+      const content = vectorEdge ? 'shapes' : 'drawings';
       // The heading names both ends; each name selects its state.
       markup += `<section class="anim-details-selection" aria-label="Selected edge">
         <h3>${loop ? `Loop on ${stateButton(edge.from, 'from')}` : `${stateButton(edge.from, 'from')} ${edge.bidirectional ? '⇄' : '→'} ${stateButton(edge.to, 'to')}`}</h3>
@@ -501,7 +501,7 @@ export function createAnimationGraph({parent, details, session, confirm: ask = m
         ${loop ? '' : `<label class="anim-detail-toggle"><input type="checkbox" data-bidirectional data-focus="bidirectional" ${edge.bidirectional ? 'checked' : ''} ${disabled}>Bidirectional<span>also plays backwards, from end to start</span></label>`}
         <label class="anim-detail-toggle"><input type="checkbox" data-cancelable data-focus="cancelable" ${edge.cancelable ? 'checked' : ''} ${disabled}>Cancelable<span>a new request cuts it short</span></label>
         <div class="anim-detail-actions">
-          ${loop ? '' : `<button class="anim-icon-button" data-reverse data-focus="reverse" aria-label="Reverse" title="Reverse: swap start and end, and reverse the ${vectorEdge ? 'keyframes' : 'frame order'}" ${disabled}>${icon('swap')}</button>`}
+          ${loop ? '' : `<button class="anim-icon-button" data-reverse data-focus="reverse" aria-label="Reverse" title="Reverse: swap start and end, and reverse the ${vectorEdge ? 'keyframes' : 'order of the steps'}" ${disabled}>${icon('swap')}</button>`}
           <button class="anim-icon-button" data-duplicate data-focus="duplicate" aria-label="Duplicate" title="Duplicate: add a parallel edge with copies of these ${content}" ${disabled}>${icon('copy')}</button>
           <button class="anim-icon-button danger" data-delete data-focus="delete" aria-label="Delete edge" title="Delete this edge" ${disabled}>${icon('trash')}</button>
         </div>

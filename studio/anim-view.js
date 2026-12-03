@@ -29,6 +29,12 @@ import {icon} from './icons.js';
 export const AUTOSAVE_DELAY = 750;
 // Browsers refuse keepalive request bodies above 64 KiB in total.
 const KEEPALIVE_LIMIT = 60 * 1024;
+export const PLACE_KEY = 'studio-anim-place';
+// A press on the − or + of a number field: how far it may move and still
+// change the field, and how long a finger or the Pencil holds it before it
+// steps without being released.
+export const STEPPER_SLOP = 10;
+export const STEPPER_HOLD_MS = 400;
 const FORMAT_LABELS = {image: 'Image · colour with alpha', matte: 'Matte · grey with alpha', field: 'Field · one value per pixel',
   vector: 'Vector · shapes with keyframes'};
 const text = value => String(value).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
@@ -116,16 +122,27 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
       input.dataset.stepped = '';
       if (input.closest('.anim-colour-panel')) continue;
       const what = input.getAttribute('aria-label') || input.closest('label')?.textContent.trim() || 'value';
-      const wrap = document.createElement('span');
+      const wrap = document.createElement('span'), focused = input === document.activeElement;
       wrap.className = 'anim-stepper';
       input.replaceWith(wrap);
       wrap.innerHTML = `<button type="button" data-step="-1" aria-label="Decrease ${what}" title="Decrease ${what}">${icon('minus')}</button><button type="button" data-step="1" aria-label="Increase ${what}" title="Increase ${what}">${icon('plus')}</button>`;
       wrap.firstChild.after(input);
+      // Taking a field out of the page blurs it, so one that was focused as
+      // it appeared (the step readout's field) gets the focus back, with
+      // the text it had selected.
+      if (focused) input.focus({preventScroll: true});
     }
   };
+  // A press on − or + steps the field at once with a mouse. With a finger or
+  // the Pencil it steps when the press is released, or once it has been held
+  // for STEPPER_HOLD_MS, as the press may turn into a pan of the row the
+  // field sits in. A held button repeats, and steps in fives after a while.
+  // The field reports the change once, when the press is released within
+  // STEPPER_SLOP px of where it began, so a held button is one edit; a press
+  // that moves further, or that the browser cancels to pan, puts the field
+  // back and changes nothing.
   let stepping = null;
-  const stepField = (button, count = 1) => {
-    const input = button.parentElement.querySelector('input');
+  const stepField = (button, input, count = 1) => {
     if (!input || input.disabled) return null;
     const before = input.value;
     if (input.value === '') input.value = input.min || '0';
@@ -134,32 +151,49 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     if (input.value !== before) input.dispatchEvent(new Event('input', {bubbles: true}));
     return input;
   };
-  // The field reports the change once, when the press ends, so a held button
-  // is one edit.
-  const stopStepping = () => {
-    if (!stepping) return;
-    clearTimeout(stepping.timer);
-    const {input} = stepping;
+  // The field of a press. A part that re-renders during it (the bar does on
+  // each step of playback) replaces the field, and the new one takes the
+  // value the press has reached.
+  const fieldOf = press => {
+    const input = press.button.parentElement?.querySelector('input');
+    if (input && input !== press.input) { input.value = press.input.value;press.input = input; }
+    return press.input;
+  };
+  const endStepping = keep => {
+    const press = stepping;
+    if (!press) return;
     stepping = null;
-    input.dispatchEvent(new Event('change', {bubbles: true}));
+    clearTimeout(press.timer);
+    const input = fieldOf(press);
+    if (keep && !press.steps) stepField(press.button, input);
+    if (input.value === press.before) return;
+    if (keep) input.dispatchEvent(new Event('change', {bubbles: true}));
+    else { input.value = press.before;input.dispatchEvent(new Event('input', {bubbles: true})); }
   };
   parent.addEventListener('pointerdown', event => {
     const button = event.target.closest?.('.anim-stepper [data-step]');
     if (!button || button.disabled) return;
-    stopStepping();
-    const input = stepField(button);
-    if (!input) return;
-    // A held button repeats, and steps in fives after a while.
+    endStepping(true);
+    const input = button.parentElement.querySelector('input');
+    if (!input || input.disabled) return;
+    const press = stepping = {button, input, before: input.value, pointerId: event.pointerId, x: event.clientX, y: event.clientY, steps: 0, timer: 0};
+    const step = count => { press.steps++;stepField(button, fieldOf(press), count); };
+    if (event.pointerType !== 'touch' && event.pointerType !== 'pen') step(1);
     let repeats = 0;
-    const repeat = () => { stepField(button, ++repeats > 12 ? 5 : 1);stepping.timer = setTimeout(repeat, 70); };
-    stepping = {input, timer: setTimeout(repeat, 400)};
+    const repeat = () => { step(++repeats > 12 ? 5 : 1);press.timer = setTimeout(repeat, 70); };
+    press.timer = setTimeout(repeat, STEPPER_HOLD_MS);
   });
-  for (const type of ['pointerup', 'pointercancel']) window.addEventListener(type, stopStepping);
+  const stepperMove = event => {
+    if (stepping?.pointerId === event.pointerId && Math.hypot(event.clientX - stepping.x, event.clientY - stepping.y) > STEPPER_SLOP) endStepping(false);
+  };
+  const stepperEnd = event => { if (stepping?.pointerId === event.pointerId) endStepping(event.type === 'pointerup'); };
+  window.addEventListener('pointermove', stepperMove);
+  for (const type of ['pointerup', 'pointercancel']) window.addEventListener(type, stepperEnd);
   // The keyboard and assistive tools press the button without a pointer.
   parent.addEventListener('click', event => {
     const button = event.target.closest?.('.anim-stepper [data-step]');
     if (!button || event.detail !== 0) return;
-    stepField(button)?.dispatchEvent(new Event('change', {bubbles: true}));
+    stepField(button, button.parentElement.querySelector('input'))?.dispatchEvent(new Event('change', {bubbles: true}));
   });
   const stepperObserver = typeof MutationObserver === 'function' ? new MutationObserver(addSteppers) : null;
   stepperObserver?.observe(parent, {childList: true, subtree: true});
@@ -186,6 +220,12 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
   // On a vector edge the playhead (seconds) and the selected shape (its index
   // in the drawing order, or null) take the selected frame's place.
   let activeEdge = null, frameIndex = 0, playhead = 0, shapeIndex = null;
+  // Where the last animation open in this browser was left, {folder, path,
+  // edge, step}: the active edge (or null) and the step on it. That
+  // animation opens there again, after a reload of the page too, while the
+  // edge exists. View state, stored per browser.
+  let place = null;
+  try { const stored = JSON.parse(storage?.getItem(PLACE_KEY) ?? 'null');if (stored && typeof stored === 'object') place = stored; } catch {}
   // The preview values of the parameters of a vector animation, by name: the
   // ones whose slider was moved. Editor state, never saved; a parameter
   // without an entry shows its default.
@@ -433,6 +473,15 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     if (reason === 'parameters') vectorParts.push(preview);
     for (const part of parts) if (!VECTOR_REASONS.has(reason) || vectorParts.includes(part)) part.update?.(event);
     for (const listener of listeners) listener(event);
+    remember();
+  }
+  // Stores where the open animation is, when that changed.
+  function remember() {
+    if (!open) return;
+    const next = {folder: open.folder, path: open.path, edge: session.edge, step: session.frame?.index ?? 0};
+    if (place && Object.keys(next).every(key => place[key] === next[key])) return;
+    place = next;
+    try { storage?.setItem(PLACE_KEY, JSON.stringify(place)); } catch {}
   }
   function status() {
     onStatus({dirty, saving: Boolean(savePromise), conflict: Boolean(conflict), error: conflict || saveError?.message || null});
@@ -509,6 +558,11 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     clearTimeout(saveTimer);saveTimer = null;
     open = next;dirty = false;conflict = null;saveError = null;editVersion++;selection = null;
     activeEdge = null;frameIndex = 0;playhead = 0;shapeIndex = null;
+    // The animation opens on the edge and step it was left at.
+    if (next && place?.folder === next.folder && place.path === next.path && edgeById(next.doc, place.edge)) {
+      selection = {kind: 'edge', id: place.edge};activeEdge = place.edge;
+      frameIndex = Number.isInteger(place.step) ? place.step : 0;
+    }
     // A reload keeps the sliders of the parameters that are still there.
     if (reason !== 'reload') parameterValues.clear();
     if (next) selectedKey = keyOf(next);
@@ -845,7 +899,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     parent.style.setProperty(property, size + 'px');
     try { storage?.setItem('studio-' + property.slice(2), String(size)); } catch {}
   }
-  for (const [property] of [...Object.values(sizes), ['--anim-timeline-height']]) {
+  for (const [property] of Object.values(sizes)) {
     try { const stored = Number(storage?.getItem('studio-' + property.slice(2)));if (stored > 0) parent.style.setProperty(property, stored + 'px'); } catch {}
   }
   for (const handle of parent.querySelectorAll('[data-resize="graph"]')) {
@@ -872,17 +926,51 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
   }
 
   // The full dope sheet is as tall as its rows, up to a cap that its border
-  // sets (6.1): at least MIN_FULL_HEIGHT, and never so tall that the drawing
-  // row keeps less than its least height.
-  function setTimelineHeight(value) {
-    const minimum = MIN_FULL_HEIGHT, part = regions.timeline.getBoundingClientRect().height;
-    const room = $('.anim-canvas-area').getBoundingClientRect().height - sheetSizes().drawing;
+  // sets (6.1): at least MIN_FULL_HEIGHT and the bar (one or two rows), the
+  // ruler and one row, and never so tall that the drawing row keeps less
+  // than its least height. `timelineCap` is the cap the user set, stored per
+  // browser; the one in use is clamped again whenever the bar or the screen
+  // changes size, without changing the stored one.
+  let timelineCap = null;
+  try { const stored = Number(storage?.getItem('studio-anim-timeline-height'));if (stored > 0) timelineCap = stored; } catch {}
+  const timelineHandle = $('[data-resize="timeline"]');
+  const barHeight = () => regions.timeline.querySelector('[data-bar]')?.getBoundingClientRect().height ?? 0;
+  const leastTimelineHeight = bar => { const s = sheetSizes();return Math.max(MIN_FULL_HEIGHT, Math.ceil(bar + s.ruler + s.row)); };
+  function setTimelineHeight(value, {store = true} = {}) {
+    const s = sheetSizes(), minimum = leastTimelineHeight(barHeight()), part = regions.timeline.getBoundingClientRect().height;
+    const room = $('.anim-canvas-area').getBoundingClientRect().height - s.drawing;
     const size = Math.round(Math.max(minimum, Math.min(Math.max(minimum, part + room), value)));
     parent.style.setProperty('--anim-timeline-height', size + 'px');
-    try { storage?.setItem('studio-anim-timeline-height', String(size)); } catch {}
+    if (store) {
+      timelineCap = size;
+      try { storage?.setItem('studio-anim-timeline-height', String(size)); } catch {}
+    }
     return size;
   }
-  const timelineHandle = $('[data-resize="timeline"]');
+  // Applies the stored cap within the limits the layout gives now; nothing
+  // while the view is not laid out.
+  const fitTimelineHeight = () => {
+    timelineBar = barHeight();
+    showTimelineHandle();
+    if (timelineCap !== null && regions.timeline.getBoundingClientRect().height > 0) setTimelineHeight(timelineCap, {store: false});
+  };
+  // The border shows only while the rows of Full are taller than its least
+  // cap, so that a drag changes its height. With one row (one drawing layer,
+  // as in every format 1 file) the part keeps the height of its content
+  // whatever the cap, and the border would seem to do nothing. `timelineBar`
+  // is the bar's height as last laid out, so a document change reads no
+  // layout.
+  let timelineBar = 0;
+  function showTimelineHandle() {
+    const s = sheetSizes();
+    timelineHandle.hidden = Math.ceil(timelineBar + s.ruler + timeline.sheet.rowCount * s.row) <= leastTimelineHeight(timelineBar);
+  }
+  session.subscribe(({reason}) => { if (['open', 'close', 'reload', 'edit', 'undo', 'redo', 'select'].includes(reason)) showTimelineHandle(); });
+  showTimelineHandle();
+  if (timelineCap !== null) parent.style.setProperty('--anim-timeline-height', timelineCap + 'px');
+  const barObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(fitTimelineHeight) : null;
+  barObserver?.observe(regions.timeline.querySelector('[data-bar]'));
+  window.addEventListener('resize', fitTimelineHeight);
   const timelineHeight = () => regions.timeline.getBoundingClientRect().height;
   timelineHandle.onpointerdown = event => {
     if (event.button !== 0) return;
@@ -949,8 +1037,11 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
       window.removeEventListener('blur', saveOnBlur);
       window.removeEventListener('beforeunload', saveOnUnload);
       window.removeEventListener('pagehide', saveOnUnload);
-      for (const type of ['pointerup', 'pointercancel']) window.removeEventListener(type, stopStepping);
+      window.removeEventListener('pointermove', stepperMove);
+      for (const type of ['pointerup', 'pointercancel']) window.removeEventListener(type, stepperEnd);
       stepperObserver?.disconnect();
+      barObserver?.disconnect();
+      window.removeEventListener('resize', fitTimelineHeight);
       clearTimeout(stepping?.timer);
       for (const part of parts) part.destroy?.();
       parent.replaceChildren();

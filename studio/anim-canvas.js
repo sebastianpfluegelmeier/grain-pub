@@ -827,7 +827,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       }
       if (options.includes('tween')) {
         parts.push(`<label class="anim-option" title="Dissolve flips whole pixels from one drawing to the other; blend mixes every channel">Tween<select data-tween-mode ${disabled}>${TWEEN_MODES.map(mode => `<option value="${mode}">${mode}</option>`).join('')}</select></label>
-          <span class="anim-option anim-actions"><button data-tween-run title="Fill the blank frames after this frame, up to the next drawn frame" ${disabled}>Fill blank frames</button></span>`);
+          <span class="anim-option anim-actions"><button data-tween-run title="Fill the blank drawings after this hold, up to the next drawn one" ${disabled}>Fill blank drawings</button></span>`);
       }
       if (t.hint && !preview && d) parts.push(`<span class="anim-option-hint">${t.hint}</span>`);
       if (t.kind === 'shift' && !preview && d) parts.push('<span class="anim-option-hint">Drag to move the whole frame.</span>');
@@ -1926,7 +1926,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       const span = tweenSpan(doc(), f.edge, f.index), mask = currentMask(), how = TWEEN_MODES.includes(mode) ? mode : tweenMode;
       session.edit(d => tweenEdge(d, f.edge, f.index, how, {mask}), {frames: span.ids, edge: f.edge});
       paintVersion++;
-      message(`Tweened ${span.ids.length} frame${span.ids.length === 1 ? '' : 's'}`);
+      message(`Tweened ${span.ids.length} drawing${span.ids.length === 1 ? '' : 's'}`);
       requestDraw();
       return true;
     } catch (error) {

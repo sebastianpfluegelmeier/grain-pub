@@ -7,13 +7,17 @@
 // edit recorded with session.edit, so undo and redo work.
 //
 // The sheet has touch-action: none and scrolls itself for a finger, without
-// momentum, so the Pencil and the mouse edit cells while fingers scroll. It
-// keeps no scrollbars, so Compact stays as tall as 6.1 says.
+// momentum, so a finger scrolls and the Pencil and the mouse edit cells
+// without the browser panning. A finger while the Pencil is down or within
+// PEN_PALM_REJECTION_MS of it is a palm and is ignored, as on the stage, and
+// so is a finger while a mouse or Pencil press is in progress. It keeps no
+// scrollbars, so Compact stays as tall as 6.1 says.
 
 import {edgeById, graphOfEdge, layerById, defaultLayerId} from './anim-model.js';
 import {MAX_EDGE_FRAMES} from './anim-format.js';
 import {celRuns, drawingUses, runAt, holdBy, moveSteps, deleteSteps} from './anim-cels.js';
 import {surface, toRGBA, shrinkRGBA, checksum} from './anim-paint.js';
+import {PEN_PALM_REJECTION_MS} from './anim-canvas.js';
 import {icon} from './icons.js';
 
 // The sizes of 6.1 in px, for a fine and a coarse pointer. `zoom` limits the
@@ -25,6 +29,10 @@ export const SHEET_SIZES = {
   coarse: {bar: 44, ruler: 28, row: 44, lane: 28, header: 132, cell: 32, zoom: [20, 96], handle: 28, key: 16, compact: 116, full: 240, drawing: 200},
 };
 export const MIN_FULL_HEIGHT = 120;
+// The middle this many px of every cell belong to the cell: the exposure
+// handle's hit area, centred on the run's right edge, narrows on narrow
+// cells so that it never reaches them (6.2).
+export const CELL_MIDDLE = 4;
 // The user's choice of Compact ('true') or Full ('false'); without one the
 // mode follows the screen (defaultCompact).
 export const COMPACT_KEY = 'studio-anim-dopesheet-compact';
@@ -74,7 +82,8 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
 
   // The cell width the user zoomed to, or null for the size of 6.1.
   let zoom = null;
-  let compactChoice = null;
+  // The stored choice of Compact or Full, or null; and the mode shown last.
+  let compactChoice = null, shownCompact = null;
   try { const stored = storage?.getItem(COMPACT_KEY);if (stored === 'true' || stored === 'false') compactChoice = stored === 'true'; } catch {}
   // Range: a tap extends the selection from its anchor, as Shift does.
   let rangeMode = false;
@@ -85,13 +94,22 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
   // tap (for double taps) and the touches down, by pointer id.
   let gesture = null, multi = null, lastTap = null;
   const touches = new Map();
-  // `version` counts document changes; the rows are rebuilt when it or what
-  // they show changes, and only the marks move on other events.
-  let version = 0, built = null, followed = null, uses = null, listening = false;
-  // Thumbnails by drawing id, {data, sum, canvas}: redrawn when the pixel
-  // array is replaced (undo, redo, reload), when an edit lists the drawing
-  // or, unless the edge is very large or playing, when its checksum differs.
-  const thumbs = new Map(), dirty = new Set();
+  // Pencil contact anywhere on the page: the Pencils down and the time until
+  // which a finger counts as a palm.
+  const pens = new Set();
+  let penUntil = 0;
+  // `version` counts document changes; the rows are worked out again when it
+  // or what they show changes, and only the marks move on other events.
+  // `drawn` holds the markup in the grid, {skeleton, lanes}, so that an edit
+  // which changes no cels (a stroke) leaves the rows' elements alone and a
+  // cel edit replaces only the lanes it changed.
+  let version = 0, built = null, drawn = null, followed = null, uses = null, listening = false;
+  // Thumbnails by drawing id, {data, sum, canvas}: a backing canvas that the
+  // canvas of each run showing the drawing copies (`copied` maps a run's
+  // canvas to the entry it copied). Redrawn when the pixel array is replaced
+  // (undo, redo, reload), when an edit lists the drawing or, unless the edge
+  // is very large or playing, when its checksum differs.
+  const thumbs = new Map(), dirty = new Set(), copied = new WeakMap();
 
   const doc = () => session.doc;
   const frame = () => session.frame;
@@ -99,6 +117,8 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
   const graph = () => edge() && graphOfEdge(doc(), edge().id);
   const compact = () => compactChoice ?? defaultCompact();
   const cellSize = () => { const [low, high] = sheetSizes().zoom;return clamp(zoom ?? sheetSizes().cell, low, high); };
+  // The exposure handle's hit width: 10 / 28 px, less on cells under 14 / 32 px.
+  const handleWidth = () => Math.min(sheetSizes().handle, cellSize() - CELL_MIDDLE);
   // Rows, top layer first; Compact shows only the active layer's.
   const layers = () => [...(graph()?.layers ?? [])].reverse();
   const rows = () => compact() ? [activeLayer()].filter(Boolean) : layers();
@@ -141,6 +161,15 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     if (layer?.kind !== 'drawing') return null;
     const run = runAt(doc(), edge().id, box.start, {layer: layer.id});
     return run.id !== null && box.end <= run.end ? {...run, layer: layer.id} : null;
+  }
+  // The run whose exposure handle a press lands on, or null. The handle's
+  // hit area is worked out here rather than taken from the element under
+  // the press, so a press on the middle of a cell is always the cell's.
+  function handleAt(event) {
+    const run = editable() ? selectedRun() : null;
+    if (!run || !rows().some(layer => layer.id === run.layer) || locate(event).layer !== run.layer) return null;
+    const x = event.clientX - sheet.getBoundingClientRect().left - sheetSizes().header + sheet.scrollLeft;
+    return Math.abs(x - (run.end + 1) * cellSize()) <= handleWidth() / 2 ? run : null;
   }
   function runAround(layerId, step) {
     return layerById(graph(), layerId)?.kind === 'drawing' ? runAt(doc(), edge().id, step, {layer: layerId}) : {start: step, end: step, id: null};
@@ -228,6 +257,7 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     const [low, high] = sheetSizes().zoom;
     zoom = clamp(px, low, high);
     sheet.style.setProperty('--cell', cellSize() + 'px');
+    sheet.style.setProperty('--handle', handleWidth() + 'px');
   }
   // One step of the zoom buttons, keeping the current step in view.
   function zoomBy(direction) {
@@ -241,10 +271,11 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
   function render() {
     const e = edge();
     sheet.hidden = !e;
-    if (!e) { if (built !== null) { grid.replaceChildren();built = null; }return; }
+    shownCompact = e ? compact() : null;
+    if (!e) { if (built !== null) { grid.replaceChildren();built = null;drawn = null; }return; }
     normalize();
     const s = sheetSizes(), shown = rows();
-    for (const [name, value] of [['cell', cellSize()], ['row', s.row], ['ruler', s.ruler], ['header', s.header], ['handle', s.handle]]) sheet.style.setProperty('--' + name, value + 'px');
+    for (const [name, value] of [['cell', cellSize()], ['row', s.row], ['ruler', s.ruler], ['header', s.header], ['handle', handleWidth()]]) sheet.style.setProperty('--' + name, value + 'px');
     sheet.style.setProperty('--steps', String(e.steps));
     const pins = pinned(), mode = compact();
     const key = [version, e.id, e.steps, mode, shown.map(layer => layer.id).join(','), mode ? active : '', [...pins].join(',')].join('|');
@@ -262,16 +293,35 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     const lines = shown.map((layer, index) => {
       const head = mode ? select : `${kindIcon(layer)}<span class="anim-layer-name">${text(layerName(g, layer))}</span>`;
       return `<div class="anim-sheet-header" data-sheet-header data-layer="${layer.id}" style="grid-row:${index + 2}">${head}</div>
-        <div class="anim-sheet-lane" data-sheet-lane data-layer="${layer.id}" style="grid-row:${index + 2}">${layer.kind === 'drawing' ? blocks(d, e, layer, pins) : ''}</div>`;
+        <div class="anim-sheet-lane" data-sheet-lane data-layer="${layer.id}" style="grid-row:${index + 2}"></div>`;
     }).join('');
-    grid.innerHTML = `<div class="anim-sheet-corner"></div>${ruler}${lines}
+    const skeleton = `<div class="anim-sheet-corner"></div>${ruler}${lines}
       <div class="anim-sheet-playhead" data-sheet-playhead></div>
       <div class="anim-sheet-selection" data-selection-box></div>
       <div class="anim-sheet-preview" data-sheet-preview hidden></div>
       <div class="anim-sheet-drop" data-sheet-drop hidden></div>
       <div class="anim-sheet-handle" data-exposure-handle hidden title="Drag to show this drawing for more or fewer steps"></div>`;
-    const check = !playing() && e.steps * (d.width * d.height * 4) <= THUMB_CHECK_BYTES;
-    for (const slot of grid.querySelectorAll('[data-thumb]')) slot.append(thumbnail(Number(slot.dataset.thumb), check));
+    if (drawn?.skeleton !== skeleton) { grid.innerHTML = skeleton;drawn = {skeleton, lanes: []}; }
+    const lanes = grid.querySelectorAll('[data-sheet-lane]');
+    shown.forEach((layer, index) => {
+      const html = layer.kind === 'drawing' ? blocks(d, e, layer, pins) : '';
+      if (drawn.lanes[index] !== html) { lanes[index].innerHTML = html;drawn.lanes[index] = html; }
+    });
+    fillThumbs(e);
+  }
+  // Gives every run's thumbnail slot its own canvas, a copy of its drawing's
+  // backing canvas, and copies it again where that was redrawn since.
+  function fillThumbs(e) {
+    const d = doc(), check = !playing() && e.steps * (d.width * d.height * 4) <= THUMB_CHECK_BYTES, entries = new Map();
+    for (const slot of grid.querySelectorAll('[data-thumb]')) {
+      const id = Number(slot.dataset.thumb);
+      if (!entries.has(id)) entries.set(id, thumbEntry(id, check));
+      const entry = entries.get(id), canvas = slot.firstElementChild ?? slot.appendChild(document.createElement('canvas'));
+      if (copied.get(canvas) === entry) continue;
+      canvas.width = entry.canvas.width;canvas.height = entry.canvas.height;
+      try { canvas.getContext?.('2d')?.drawImage(entry.canvas, 0, 0); } catch {}
+      copied.set(canvas, entry);
+    }
   }
   // A run is a block: a thumbnail and the drawing number when it is two
   // cells wide or more, the number alone otherwise. The number is underlined
@@ -335,7 +385,8 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     }
   }
 
-  function thumbnail(id, check) {
+  // The backing canvas of a drawing's thumbnail, redrawn when it is stale.
+  function thumbEntry(id, check) {
     const d = doc(), data = d.pixels.get(id);
     let entry = thumbs.get(id);
     const scale = Math.min(1, THUMB_PIXELS / Math.max(d.width, d.height));
@@ -346,12 +397,12 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
       canvas.width = w;canvas.height = h;
       // A thumbnail that could not be drawn stays marked, so the next
       // rebuild tries again instead of keeping the old picture.
-      const drawn = drawThumb(canvas, d, data);
-      entry = {data: drawn ? data : null, sum: data ? sum ?? checksum(data) : null, canvas};
+      const ok = drawThumb(canvas, d, data);
+      entry = {data: ok ? data : null, sum: data ? sum ?? checksum(data) : null, canvas};
       thumbs.set(id, entry);
-      if (drawn) dirty.delete(id);
+      if (ok) dirty.delete(id);
     }
-    return entry.canvas;
+    return entry;
   }
   // Returns false when the browser gave no drawing context or drawing failed.
   function drawThumb(canvas, d, data) {
@@ -405,17 +456,20 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     if (!edge() || event.target.closest?.('select,button,input')) return;
     const touch = event.pointerType === 'touch';
     if (touch) {
+      if (pens.size || Date.now() < penUntil || (gesture && !gesture.touch)) { event.preventDefault();return; }
       touches.set(event.pointerId, {x0: event.clientX, y0: event.clientY, x: event.clientX, y: event.clientY, t0: now()});
       listen();
       if (touches.size > 1 || multi) { startMulti();return; }
     } else if (event.button !== 0 || multi) return;
     const target = event.target;
     let next = null;
-    if (target.closest?.('[data-exposure-handle]')) next = {kind: 'handle', run: editable() ? selectedRun() : null, k: 0};
-    else if (target.closest?.('[data-sheet-ruler]')) next = {kind: 'scrub'};
+    if (target.closest?.('[data-sheet-ruler]')) next = {kind: 'scrub'};
     else if (target.closest?.('[data-sheet-header]')) next = {kind: 'header', layer: Number(target.closest('[data-sheet-header]').dataset.layer)};
-    else if (target.closest?.('[data-sheet-lane]')) next = {kind: 'cell'};
-    if (!next || (next.kind === 'handle' && !next.run)) { unlisten();return; }
+    else if (target.closest?.('[data-exposure-handle],[data-sheet-lane]')) {
+      const run = handleAt(event);
+      next = run ? {kind: 'handle', run, k: 0} : {kind: 'cell'};
+    }
+    if (!next) { unlisten();return; }
     event.preventDefault();
     // Keys work from here on; a press is no reason to show the focus ring.
     if (!touch) sheet.focus?.({preventScroll: true, focusVisible: false});
@@ -471,7 +525,7 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     }
     if (g.held) {
       if (!g.mode && far && g.kind === 'cell' && editable()) g.mode = 'pick';
-      if (g.mode === 'pick') { g.drop = dropAt(locate(event).step);mark(); }
+      if (g.mode === 'pick') { g.drop = dropAt(locate(event).step);g.aimed ||= Boolean(g.drop);mark(); }
       return;
     }
     if (g.touch) {
@@ -498,20 +552,35 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     gesture = null;
     unlisten();
     if (event.type === 'pointercancel') { mark();return; }
-    if (g.kind === 'handle') { if (g.k) resize(g.run, g.k);else mark();return; }
+    if (g.kind === 'handle') {
+      // The handle's hit area reaches into the cells on either side of the
+      // edge, so a press on it that neither moved nor changed the hold is a
+      // tap on the cell under it.
+      if (g.k) resize(g.run, g.k);
+      else if (Math.hypot(event.clientX - g.x0, event.clientY - g.y0) <= HOLD_SLOP) tap({...g, place: locate(event), deferred: true}, event);
+      else mark();
+      return;
+    }
     if (g.kind === 'header') { if (g.touch && !g.mode) activate(g.layer);else mark();return; }
     if (g.kind !== 'cell') { mark();return; }
-    if (g.mode === 'pick') { if (g.drop) moveTo(g.drop.at);else mark();return; }
+    // A long press released over the picked-up cels, without having shown a
+    // place to drop them, is a long press: the cel menu opens.
+    if (g.mode === 'pick') { if (g.drop) moveTo(g.drop.at);else if (g.aimed) mark();else { mark();openMenu(event); }return; }
     if (g.held) { mark();openMenu(event);return; }
     if (g.mode) { mark();return; }
-    // A tap or a click that did not drag. A second one on the same run
-    // within DOUBLE_TAP_MS selects the run.
+    tap(g, event);
+  }
+  // A tap or a click that did not drag. A second one on the same run within
+  // DOUBLE_TAP_MS selects the run. A finger selects now, as the mouse and the
+  // Pencil did when they pressed, and stops playback as they did.
+  function tap(g, event) {
     const place = g.place, run = runAround(place.layer, place.step);
     const double = lastTap && now() - lastTap.time <= DOUBLE_TAP_MS && lastTap.layer === place.layer && lastTap.step >= run.start && lastTap.step <= run.end;
     lastTap = double ? null : {time: now(), layer: place.layer, step: place.step};
+    if (g.touch || g.deferred || double) onStop();
     if (double) selectRun(place);
     else if (g.touch) selectCell(place.layer, place.step, {extend: rangeMode});
-    else if (g.deferred) selectCell(place.layer, place.step);
+    else if (g.deferred) selectCell(place.layer, place.step, {extend: rangeMode || event.shiftKey});
     else mark();
   }
 
@@ -557,6 +626,40 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     if (moved) { followed = `${frame()?.edge}:${frame()?.index}:${active}`;onChange(); }
     if (edge()) mark();
   }
+
+  // Without a stored choice the mode follows the screen (defaultCompact), so
+  // a rotation or a resize that changes it shows the other mode at once.
+  const screenChanged = () => {
+    if (compactChoice !== null || shownCompact === null || compact() === shownCompact) return;
+    followed = null;
+    render();onChange();
+  };
+  const orientation = globalThis.matchMedia?.('(orientation: landscape)');
+  orientation?.addEventListener?.('change', screenChanged);
+  globalThis.addEventListener?.('resize', screenChanged);
+
+  // The Pencil on the page takes back what fingers on the sheet are doing,
+  // since a palm may have landed first, and makes later touches palms.
+  // A Pencil counts as down from its press until it lifts or hovers, and
+  // a press forgets any other, so a lift the page missed cannot keep it down.
+  function onPen(event) {
+    if (event.pointerType !== 'pen') return;
+    const touching = event.type === 'pointerdown' || (event.type === 'pointermove' && (event.buttons > 0 || event.pressure > 0));
+    if (event.type === 'pointerdown') pens.clear();
+    if (touching) pens.add(event.pointerId);
+    else pens.delete(event.pointerId);
+    if (event.type === 'pointermove' && !touching) return;
+    penUntil = Date.now() + PEN_PALM_REJECTION_MS;
+    if (event.type === 'pointerdown' && (touches.size || multi)) dropTouches();
+  }
+  function dropTouches() {
+    if (gesture?.touch) { clearTimeout(gesture.timer);gesture = null; }
+    multi = null;touches.clear();
+    unlisten();
+    if (edge()) mark();
+  }
+  const PEN_EVENTS = ['pointerdown', 'pointermove', 'pointerup', 'pointercancel'];
+  for (const type of PEN_EVENTS) globalThis.addEventListener?.(type, onPen, true);
 
   sheet.addEventListener('pointerdown', down);
   // Right-click opens the cel menu; a long press of a finger or the Pencil
@@ -627,7 +730,7 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     record,
     removeSelected,
     // The thumbnail canvas of a drawing, as the runs show it, for Use drawing….
-    thumbnail: id => doc()?.pixels.has(id) ? thumbnail(id, !playing()) : null,
+    thumbnail: id => doc()?.pixels.has(id) ? thumbEntry(id, !playing()).canvas : null,
     // The selection: {edge, layers (top first), start, end}, or null
     // without an active edge.
     get selection() {
@@ -639,6 +742,8 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     // The active layer's id.
     get layer() { return edge() ? activeLayer()?.id ?? null : null; },
     get compact() { return compact(); },
+    // The number of rows Full shows, one per layer; 0 without an active edge.
+    get rowCount() { return edge() ? layers().length : 0; },
     // true or false stores the user's choice; null returns to the default.
     setCompact(value) {
       compactChoice = value === null ? null : Boolean(value);
@@ -655,6 +760,9 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
       clearTimeout(gesture?.timer);
       gesture = null;multi = null;touches.clear();
       unlisten();
+      orientation?.removeEventListener?.('change', screenChanged);
+      for (const type of PEN_EVENTS) globalThis.removeEventListener?.(type, onPen, true);
+      globalThis.removeEventListener?.('resize', screenChanged);
       parent.replaceChildren();
     },
   };

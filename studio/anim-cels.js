@@ -21,13 +21,17 @@
 // A refusal throws an Error with the message for the user, both when the
 // edit is made and when it is applied. copyCels returns a clip for pasteCels.
 //
-// Keys (M7) and clips (M8): an edit of one edge is planned as new cels per
-// layer and a map of key times, so later milestones add maps where these
-// edits refuse today. Edits that insert or delete steps move keys already;
-// retime, reverse and the rate change refuse keys; edits that move steps
-// refuse an edge a clip shows, as its clip cels would need remapping.
+// Keys (M7) and clips (M8): an edit is planned as changes of edges, each
+// with new cels per layer and a map of key times, and its undo scope is the
+// edges its plan changes. Edits that insert or delete steps move keys
+// already, and of keys that land on one step the earlier stays. Retime,
+// reverse and the rate change refuse keys: M7 adds their key maps, and
+// Reverse also needs each key's curve reversed (reverseCurve), which a map
+// of times cannot do. Edits that move steps refuse an edge a clip shows: M8
+// adds the clip cels of the parent edges to the plan as changes of their
+// own edges (`also`), which widens the scope with them.
 
-import {MAX_FRAMES, MAX_PIXEL_BYTES, MAX_EDGE_FRAMES, poolOrder} from './anim-format.js';
+import {MAX_FRAMES, MAX_PIXEL_BYTES, MAX_EDGE_FRAMES, poolOrder, isV1Representable, v1MetadataFits} from './anim-format.js';
 import {MAX_FPS, allGraphs, graphIdOf, graphOfEdge, edgeById, layerById, defaultLayerId, contentOf, celsOf, nodeById,
   nodeLabel, isLoop, isVectorDocument, newFrameId, blankFrame, framePixels} from './anim-model.js';
 
@@ -72,6 +76,7 @@ function drawingRow(doc, edge, layer) {
 
 function drawingRows(doc, edge, {layer, layers = [layer]}) {
   const ids = layers.map(id => drawingRow(doc, edge, id));
+  if (!ids.length) fail('Select cels on a drawing layer');
   if (new Set(ids).size !== ids.length) fail('Each layer can be chosen once');
   return ids;
 }
@@ -158,33 +163,54 @@ export function drawingChoices(doc, edgeId, {layer} = {}) {
 
 // Planning --------------------------------------------------------------------------
 //
-// A plan of an edit of one edge holds its new step count, the new cels of
-// the layers it changes (`cels`, layer id → array), how keys move (`keys`,
-// t → new t or null to drop them; null leaves keys alone) and the drawings it
-// adds (`add`, [id, pixels]). Planning reads the document and never changes
-// it, so an edit is planned once when it is made, to refuse early and list
-// its frames, and again when it is applied.
+// A plan holds `changes`, one per edge it changes: the edge, its new step
+// count, the new cels of the layers it changes (`cels`, layer id → array)
+// and how keys move (`keys`, t → new t or null to drop them; null leaves
+// keys alone). It also holds the drawings the edit adds (`add`, [id,
+// pixels]) and the result. Planning reads the document and never changes
+// it, so an edit is planned once when it is made, to refuse early, list its
+// frames and scope it to the edges it changes, and again when it is applied.
 
 function edgeEdit(doc, label, edgeId, plan) {
   const first = plan(doc);
-  return {label, edges: [edgeId], frames: first.add.map(([id]) => id), change: d => applyPlan(d, plan(d))};
+  return {label, edges: first.changes.map(change => change.edge.id), frames: first.add.map(([id]) => id), change: d => applyPlan(d, plan(d))};
 }
 
-function planned(doc, edge, {steps = edge.steps, cels = new Map(), keys = null, add = [], result}) {
-  if (steps > MAX_EDGE_FRAMES) fail(`An edge can have at most ${MAX_EDGE_FRAMES} steps`);
-  if (cels.size) checkPool(doc, edge, cels);
-  return {edge, steps, cels, keys, add, result};
+// The plan of an edit of `edge`, with `also` the changes it makes to other
+// edges, each {edge, steps, cels, keys} with the same defaults.
+function planned(doc, edge, {steps = edge.steps, cels = new Map(), keys = null, also = [], add = [], result}) {
+  const changes = [{edge, steps, cels, keys}, ...also.map(change => ({steps: change.edge.steps, cels: new Map(), keys: null, ...change}))];
+  for (const change of changes) if (change.steps > MAX_EDGE_FRAMES) fail(`An edge can have at most ${MAX_EDGE_FRAMES} steps`);
+  if (changes.some(change => change.cels.size)) {
+    checkPool(doc, changes);
+    if (tooLarge(doc, changes)) fail('The file would exceed 1 MiB of metadata, the most a saved animation holds');
+  }
+  return {changes, add, result};
+}
+
+// Whether a format 1 document would need more metadata than a file holds
+// (1 MiB) after the changes, at `fps`. Every edit result of a format 1
+// document must still encode.
+function tooLarge(doc, changes, fps = doc.fps) {
+  if (!isV1Representable(doc)) return false;
+  const byEdge = new Map(changes.map(change => [change.edge, change]));
+  const edges = doc.edges.map(edge => {
+    const change = byEdge.get(edge);
+    if (!change) return edge;
+    return {...edge, steps: change.steps, content: edge.content.map(entry => change.cels.has(entry.layer) ? {...entry, cels: change.cels.get(entry.layer)} : entry)};
+  });
+  return !v1MetadataFits({...doc, fps, edges});
 }
 
 // The pool after the edit: every graph's drawing cels, with the planned
-// ones in place of the edge's (3.12).
-function checkPool(doc, edge, cels) {
-  const pool = new Set();
+// ones in place of the changed edges' (3.12).
+function checkPool(doc, changes) {
+  const plannedCels = new Map(changes.map(change => [change.edge, change.cels])), pool = new Set();
   for (const graph of allGraphs(doc)) {
     const layers = graph.layers.filter(layer => layer.kind === 'drawing').map(layer => layer.id);
     for (const other of graph.edges) {
       for (const layer of layers) {
-        const list = other === edge && cels.has(layer) ? cels.get(layer) : contentOf(other, layer)?.cels ?? [];
+        const list = plannedCels.get(other)?.get(layer) ?? contentOf(other, layer)?.cels ?? [];
         for (const id of list) if (id !== null) pool.add(id);
       }
     }
@@ -193,24 +219,30 @@ function checkPool(doc, edge, cels) {
   if (pool.size * framePixels(doc) > MAX_PIXEL_BYTES) fail('The drawings of this animation would exceed 32 MiB');
 }
 
-function applyPlan(doc, {edge, steps, cels, keys, add, result}) {
+function applyPlan(doc, {changes, add, result}) {
   for (const [id, data] of add) doc.pixels.set(id, data);
-  for (const [layer, list] of cels) {
-    // A layer without content shows nothing, so an empty row needs no entry.
-    const entry = contentOf(edge, layer, list.some(id => id !== null));
-    if (entry) entry.cels = list;
+  for (const {edge, steps, cels, keys} of changes) {
+    for (const [layer, list] of cels) {
+      // A layer without content shows nothing, so an empty row needs no entry.
+      const entry = contentOf(edge, layer, list.some(id => id !== null));
+      if (entry) entry.cels = list;
+    }
+    if (keys) for (const entry of edge.content) moveKeys(entry, keys);
+    edge.steps = steps;
   }
-  if (keys) for (const entry of edge.content) moveKeys(entry, keys);
-  edge.steps = steps;
   return result;
 }
 
 // Gives every key the step `map(t)`, or drops it when that is null. A move
-// of steps can change the order of keys, so they are sorted again. A track
-// left without keys is removed.
+// of steps can change the order of keys, so they are sorted again. Of keys
+// that land on the same step the one that came first stays, as Retime ×½
+// keeps the earlier of two (7.2), so times stay strictly increasing. A
+// track left without keys is removed.
 function moveKeys(entry, map) {
   for (const [property, track] of Object.entries(entry.tracks ?? {})) {
-    const keys = track.map(key => ({...key, t: map(key.t)})).filter(key => key.t !== null).sort((a, b) => a.t - b.t);
+    // The sort is stable and the track was in time order, so the first of equal times came first.
+    const moved = track.map(key => ({...key, t: map(key.t)})).filter(key => key.t !== null).sort((a, b) => a.t - b.t);
+    const keys = moved.filter((key, index) => index === 0 || key.t !== moved[index - 1].t);
     if (keys.length) entry.tracks[property] = keys;
     else delete entry.tracks[property];
   }
@@ -425,7 +457,10 @@ export function copyCels(doc, edgeId, from, to, options = {}) {
 // Inserts a clip's steps before step `index`, its rows on `layers` (as many
 // as it has rows) while the other layers hold, as insertSteps does. In the
 // document it was copied from the cels show the same drawings; in another
-// one each drawing is copied into the pool once.
+// one each drawing is copied into the pool once. An id the clip names is
+// still its drawing when the document has it, as newFrameId never hands an
+// id to another drawing, not even after an undo freed it; a drawing an undo
+// removed is copied back from the clip.
 export function pasteCels(doc, edgeId, index, clip, options = {}) {
   return edgeEdit(doc, 'Paste cels', edgeId, d => {
     const edge = pixelEdge(d, edgeId);
@@ -555,7 +590,13 @@ function ratePlan(doc, factor) {
       edges.push({edge, sources: up ? range(0, edge.steps * k).map(step => Math.floor(step / k)) : range(0, edge.steps / k).map(step => step * k)});
     }
   }
-  return {fps: up ? doc.fps * k : doc.fps / k, edges};
+  const fps = up ? doc.fps * k : doc.fps / k;
+  if (up) {
+    const changes = edges.map(({edge, sources}) => ({edge, steps: sources.length,
+      cels: new Map(edge.content.filter(entry => Array.isArray(entry.cels)).map(entry => [entry.layer, sources.map(step => entry.cels[step])]))}));
+    if (tooLarge(doc, changes, fps)) refuse('the file would exceed 1 MiB of metadata, the most a saved animation holds');
+  }
+  return {fps, edges};
 }
 
 function applyRate(doc, {fps, edges}) {

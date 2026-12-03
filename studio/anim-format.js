@@ -365,18 +365,7 @@ export function encodeAnimation(doc) {
     return cels;
   };
   const pool = new Map(poolOrder(doc).map((frame, index) => [frame, index]));
-  const meta = {
-    fps: doc.fps,
-    nodes: doc.nodes.map(node => ({id: node.id, name: node.name, x: node.x ?? 0, y: node.y ?? 0})),
-    edges: doc.edges.map(edge => ({
-      id: edge.id, from: edge.from, to: edge.to,
-      bidirectional: edge.bidirectional, cancelable: edge.cancelable,
-      frames: framesOf(edge).map(frame => pool.get(frame)),
-    })),
-    next_node_id: doc.nextNodeId,
-    next_edge_id: doc.nextEdgeId,
-    palette: doc.palette ?? [],
-  };
+  const meta = v1Metadata(doc, edge => framesOf(edge).map(frame => pool.get(frame)));
   if (pool.size > MAX_FRAMES) fail(`animation has ${pool.size} frames, more than ${MAX_FRAMES}`);
   validateMetadata(meta, pool.size);
   const size = frameBytes(doc);
@@ -393,6 +382,51 @@ export function encodeAnimation(doc) {
   }
   return out;
 }
+
+// The format 1 metadata of a pixel document, with `frames(edge)` giving
+// each edge's pool indices.
+function v1Metadata(doc, frames) {
+  return {
+    fps: doc.fps,
+    nodes: doc.nodes.map(node => ({id: node.id, name: node.name, x: node.x ?? 0, y: node.y ?? 0})),
+    edges: doc.edges.map(edge => ({
+      id: edge.id, from: edge.from, to: edge.to,
+      bidirectional: edge.bidirectional, cancelable: edge.cancelable,
+      frames: frames(edge),
+    })),
+    next_node_id: doc.nextNodeId,
+    next_edge_id: doc.nextEdgeId,
+    palette: doc.palette ?? [],
+  };
+}
+
+// The bytes of the metadata encodeAnimation writes for a v1-representable
+// pixel document (MAX_METADATA_BYTES at most), counted without writing out
+// the step lists, so an edit can check its result cheaply.
+export function v1MetadataBytes(doc) {
+  const pool = new Map(poolOrder(doc).map((frame, index) => [frame, index]));
+  const digits = n => n < 10 ? 1 : n < 100 ? 2 : n < 1000 ? 3 : String(n).length;
+  let bytes = v1OutlineBytes(doc);
+  for (const cels of v1Cels(doc)) {
+    // Each index and the comma after it, one comma fewer than indices.
+    for (const frame of cels) bytes += (pool.has(frame) ? digits(pool.get(frame)) : 4) + 1;
+    if (cels.length) bytes -= 1;
+  }
+  return bytes;
+}
+
+// Whether that metadata fits in MAX_METADATA_BYTES. No pool index reaches
+// the number of cels, which bounds each index's digits, so most documents
+// fit without working out the pool.
+export function v1MetadataFits(doc) {
+  const cels = v1Cels(doc).reduce((sum, list) => sum + list.length, 0);
+  if (v1OutlineBytes(doc) + (String(Math.max(0, cels - 1)).length + 1) * cels <= MAX_METADATA_BYTES) return true;
+  return v1MetadataBytes(doc) <= MAX_METADATA_BYTES;
+}
+
+const v1Cels = doc => doc.edges.map(edge => edge.content.find(entry => entry.layer === doc.layers[0].id)?.cels ?? []);
+// The metadata with empty step lists.
+const v1OutlineBytes = doc => new TextEncoder().encode(JSON.stringify(v1Metadata(doc, () => []))).length;
 
 function encodeVector(doc) {
   const meta = {
