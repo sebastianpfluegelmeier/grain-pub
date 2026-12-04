@@ -4,7 +4,8 @@
 // and the input of 6.2 for the mouse, the Pencil and fingers. A row's header
 // holds the layer's kind icon, its name, the eye and the lock, and is the
 // grip that moves the layer up or down; the active layer is the session's
-// (6.4). The timeline part
+// (6.4). A diamond marks each cel where the layer has a key (6.5); a tap on
+// it opens the key menu. The timeline part
 // (anim-timeline.js) mounts it under its bar and keeps playback, the onion
 // skin, copy and paste and the menus. Every edit is an anim-cels.js edit
 // recorded with session.edit, so undo and redo work.
@@ -21,6 +22,7 @@ import {MAX_EDGE_FRAMES} from './anim-format.js';
 import {celRuns, drawingUses, runAt, holdBy, moveSteps, moveCels, deleteSteps, moveLayer} from './anim-cels.js';
 import {surface, toRGBA, shrinkRGBA, checksum} from './anim-paint.js';
 import {PEN_PALM_REJECTION_MS} from './anim-canvas.js';
+import {PROPERTY_NAMES} from './anim-motion.js';
 import {icon} from './icons.js';
 
 // The sizes of 6.1 in px, for a fine and a coarse pointer. `zoom` limits the
@@ -78,11 +80,12 @@ function kindIcon(layer) {
 // `editable()` says whether the document may change now; `playing()` whether
 // the edge plays (thumbnails then skip their checksum); `pinned()` gives the
 // set of pinned drawing ids. `onMenu({x, y})` opens the cel menu at a client
-// point and `onLayerMenu({x, y, layer})` the layer menu of a layer, `onStop()`
+// point, `onLayerMenu({x, y, layer})` the layer menu of a layer and
+// `onKeyMenu({x, y, layer, step})` the key menu of a layer's keys at a step, `onStop()`
 // stops playback, `onChange()` reports a change the bar shows (zoom, mode,
 // Range, Ripple) and `onError(error)` an edit the document refused.
 export function createDopeSheet({parent, session, storage = null, editable = () => true, playing = () => false, pinned = () => new Set(),
-  onMenu = () => {}, onLayerMenu = () => {}, onStop = () => {}, onChange = () => {}, onError = () => {}}) {
+  onMenu = () => {}, onLayerMenu = () => {}, onKeyMenu = () => {}, onStop = () => {}, onChange = () => {}, onError = () => {}}) {
   parent.innerHTML = `<div class="anim-sheet" data-sheet tabindex="0" role="application" aria-roledescription="dope sheet" hidden
     aria-label="Dope sheet. Arrow keys select steps and layers, Shift extends the selection, Alt with an arrow moves the selected steps, Delete removes them, Enter opens the cel menu."><div class="anim-sheet-grid" data-sheet-grid></div></div>`;
   const sheet = parent.querySelector('[data-sheet]'), grid = parent.querySelector('[data-sheet-grid]');
@@ -312,7 +315,7 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     if (!e) { if (built !== null) { grid.replaceChildren();built = null;drawn = null; }return; }
     normalize();
     const s = sheetSizes(), shown = rows();
-    for (const [name, value] of [['cell', cellSize()], ['row', s.row], ['ruler', s.ruler], ['header', s.header], ['handle', handleWidth()]]) sheet.style.setProperty('--' + name, value + 'px');
+    for (const [name, value] of [['cell', cellSize()], ['row', s.row], ['ruler', s.ruler], ['header', s.header], ['handle', handleWidth()], ['key', s.key]]) sheet.style.setProperty('--' + name, value + 'px');
     sheet.style.setProperty('--steps', String(e.steps));
     const pins = pinned(), mode = compact(), views = shown.map(layer => { const view = session.layerView(layer.id, graphId());return `${layer.id}${view.shown ? '' : 'h'}${view.locked ? 'l' : ''}`; });
     const key = [version, e.id, e.steps, mode, views.join(','), mode ? activeId() : '', [...pins].join(',')].join('|');
@@ -344,7 +347,7 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     if (drawn?.skeleton !== skeleton) { grid.innerHTML = skeleton;drawn = {skeleton, lanes: []}; }
     const lanes = grid.querySelectorAll('[data-sheet-lane]');
     shown.forEach((layer, index) => {
-      const html = layer.kind === 'drawing' ? blocks(d, e, layer, pins) : '';
+      const html = (layer.kind === 'drawing' ? blocks(d, e, layer, pins) : '') + keys(e, layer);
       if (drawn.lanes[index] !== html) { lanes[index].innerHTML = html;drawn.lanes[index] = html; }
     });
     fillThumbs(e);
@@ -388,6 +391,16 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
       const thumb = count >= 2 ? `<span class="anim-run-thumb anim-checker" data-thumb="${run.id}" style="aspect-ratio:${d.width} / ${d.height}"></span>` : '';
       return `<div class="anim-run${run.shared ? ' shared' : ''}${pin ? ' pinned' : ''}" ${place} data-id="${run.id}" title="${title}">${thumb}<span class="anim-run-number">${run.number}</span></div>`;
     }).join('');
+  }
+  // A diamond on each cel where the layer has a key on this edge, naming the
+  // properties keyed there.
+  function keys(e, layer) {
+    const steps = new Map();
+    for (const [property, track] of Object.entries(contentOf(e, layer.id)?.tracks ?? {})) {
+      for (const key of track) steps.set(key.t, [...steps.get(key.t) ?? [], PROPERTY_NAMES[property] ?? property]);
+    }
+    return [...steps].sort((a, b) => a[0] - b[0]).map(([t, names]) =>
+      `<span class="anim-sheet-key" data-sheet-key data-step="${t}" style="--s:${t}" title="Key at step ${t + 1}: ${text(names.join(', '))}. Tap for the key menu"></span>`).join('');
   }
   // The marks over the rows: the current step, the selection, the outlines
   // of the selected run's drawing elsewhere, the exposure handle, and what a
@@ -503,9 +516,16 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     return {step: clamp(Math.floor(x / cellSize()), 0, edge().steps - 1), layer: shown[row]?.id ?? null};
   }
   // The cel menu opens above the row under the pointer, so it leaves the cells in view.
-  function openMenu(event) {
+  function openMenu(event, open = onMenu, extra = {}) {
     const s = sheetSizes(), box = sheet.getBoundingClientRect(), shown = rows(), row = shown.findIndex(layer => layer.id === locate(event).layer);
-    onMenu({x: event.clientX, y: Math.min(event.clientY, box.top + s.ruler + Math.max(0, row) * s.row - sheet.scrollTop)});
+    open({x: event.clientX, y: Math.min(event.clientY, box.top + s.ruler + Math.max(0, row) * s.row - sheet.scrollTop), ...extra});
+  }
+  // A tap on a key's diamond selects its cel and opens the key menu there.
+  function keyMenu(g, event) {
+    const layer = g.place.layer, step = clamp(g.key, 0, edge().steps - 1);
+    onStop();
+    selectCell(layer, step);
+    openMenu(event, onKeyMenu, {layer, step});
   }
   function listen() {
     if (listening) return;
@@ -540,8 +560,8 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
       next = {kind: 'header', layer, wasActive: layer === activeId(), onName: Boolean(target.closest('[data-layer-name]'))};
     }
     else if (target.closest?.('[data-exposure-handle],[data-sheet-lane]')) {
-      const run = handleAt(event);
-      next = run ? {kind: 'handle', run, k: 0} : {kind: 'cell'};
+      const run = handleAt(event), key = target.closest?.('[data-sheet-key]');
+      next = key ? {kind: 'cell', key: Number(key.dataset.step)} : run ? {kind: 'handle', run, k: 0} : {kind: 'cell'};
     }
     if (!next) { unlisten();return; }
     event.preventDefault();
@@ -654,6 +674,7 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     if (g.mode === 'pick') { if (g.drop) moveTo(g.drop.at);else if (g.aimed) mark();else { mark();openMenu(event); }return; }
     if (g.held) { mark();openMenu(event);return; }
     if (g.mode) { mark();return; }
+    if (g.key !== undefined) { keyMenu(g, event);return; }
     tap(g, event);
   }
   // The end of a press on a row's header (6.2): a tap or a click makes the

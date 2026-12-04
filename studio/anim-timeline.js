@@ -3,7 +3,8 @@
 // drawings-per-second field, the onion skin settings with pins and the
 // ghosts from neighbouring edges, Loop range, Range, Ripple, the light table,
 // Add layer, zoom and Compact/Full, the cel menu with Use drawing… and
-// Repeat…, and the layer menu of M6. The grid itself is anim-dopesheet.js;
+// Repeat…, the layer menu of M6 with the motion items of M7 (Parent, Bake,
+// Simplify keys) and the key menu of a key's diamond. The grid itself is anim-dopesheet.js;
 // every cel and layer edit is an anim-cels.js edit recorded through it or
 // the session, except Tween, which the canvas runs.
 
@@ -13,6 +14,7 @@ import {newDrawingAt, useDrawing, makeUnique, linkToPrevious, holdBy, splitHold,
   reverseSteps, runAt, drawingUses, drawingNumbers, drawingChoices, addLayer, renameLayer, moveLayer, setLayerGuide, setLayerHidden, duplicateLayer, deleteLayer,
   REPEAT_MODES} from './anim-cels.js';
 import {LIGHT_TABLE} from './anim-composite.js';
+import {setParent, bakeTransform, simplifyKeys, setKeyCurves, deleteKeys, CURVE_PRESETS, PROPERTY_NAMES} from './anim-motion.js';
 import {createDopeSheet, TOUCH_HOLD_MS} from './anim-dopesheet.js';
 import {GHOST_MODES, TWEEN_MODES} from './anim-paint.js';
 import {icon} from './icons.js';
@@ -104,6 +106,7 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
 
   const sheet = createDopeSheet({parent: $('[data-sheet-host]'), session, storage, editable, playing: () => Boolean(playing),
     pinned: () => pinned, onMenu: ({x, y}) => openPopover('cel', {x, y}), onLayerMenu: ({x, y, layer}) => openPopover('layer', {x, y, layer}),
+    onKeyMenu: ({x, y, layer, step}) => openPopover('key', {x, y, layer, step}),
     onStop: () => stop(), onChange: () => { renderBar();renderPopover(); }, onError});
 
   // Onion skin ------------------------------------------------------------------------
@@ -462,6 +465,7 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     if (kind === 'onion') return onionContent();
     if (kind === 'light') return lightChoices();
     if (kind === 'layer') return layerContent(edge);
+    if (kind === 'key') return keyContent(edge);
     if (kind === 'use') return useContent(edge, f);
     if (kind === 'repeat') return repeatContent(edge, selection);
     const can = editable(), d = doc(), layer = sheet.layer, drawing = layerById(graphOfEdge(d, edge.id), layer)?.kind === 'drawing';
@@ -561,7 +565,37 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
         ${item('layer-duplicate="share"', 'Duplicate', refusal(() => duplicateLayer(d, graphId, layer.id, {drawings: 'share'})), 'A copy of this layer above it that shows the same drawings')}
         ${item('layer-duplicate="copy"', 'Duplicate drawings', refusal(() => duplicateLayer(d, graphId, layer.id, {drawings: 'copy'})), 'A copy of this layer above it with copies of its drawings, to change on their own')}
         ${item('layer-delete', 'Delete', refusal(() => deleteLayer(d, graphId, layer.id)), 'Delete this layer and what it shows on every edge (undo brings it back)')}
+      </div>
+      <div class="anim-layer-items" role="group" aria-label="Motion of ${text(label)}">
+        <label class="anim-layer-rename" title="Parent: this layer follows the moves, turns and scales of the layer chosen">Parent to<select data-layer-parent ${can ? '' : 'disabled'}>
+          <option value="">None</option>${graph.layers.filter(other => other !== layer).map(other => `<option value="${other.id}" ${layer.parent === other.id ? 'selected' : ''}>${text(layerLabel(graph, other))}</option>`).join('')}
+        </select></label>
+        ${item('layer-simplify', 'Simplify keys', refusal(() => simplifyKeys(d, edge.id, layer.id)), 'Remove the keys on this edge that the motion does not need (one undo step)')}
+        ${item('layer-bake', 'Bake motion into drawings', refusal(() => bakeTransform(d, edge.id, layer.id)), 'Draw each cel of this edge where the layer is moved, turned and scaled, then remove those keys (one undo step)')}
       </div>`;
+  }
+  // The key menu (6.5) of the keys a layer has at one step: their speed
+  // curve and Delete key, each one undo step. The curve the keys share is
+  // marked.
+  function keysAt(edge, layer, step) {
+    const tracks = contentOf(edge, layer)?.tracks ?? {}, selection = {};
+    for (const [property, track] of Object.entries(tracks)) if (track.some(key => key.t === step)) selection[property] = [step];
+    return Object.keys(selection).length ? selection : null;
+  }
+  function keyContent(edge) {
+    const {layer, step} = popover, selection = keysAt(edge, layer, step), d = doc();
+    if (!selection) return '<p class="anim-popover-note">No key at this step.</p>';
+    const tracks = contentOf(edge, layer).tracks, curves = new Set(Object.keys(selection).map(property => JSON.stringify(tracks[property].find(key => key.t === step).curve ?? null)));
+    const refusal = make => { try { make();return null; } catch (error) { return error.message; } };
+    const item = (data, label, refused, title, current = false) => `<button role="menuitem" data-${data} ${current ? 'aria-current="true"' : ''} title="${text(refused ?? title)}" ${refused ? 'disabled' : ''}>${current ? '✓ ' : ''}${label}</button>`;
+    const curve = (name, label, title) => item(`sheet-key-curve="${name}"`, label, refusal(() => setKeyCurves(d, edge.id, layer, selection, CURVE_PRESETS[name])), title,
+      curves.size === 1 && curves.has(JSON.stringify(CURVE_PRESETS[name])));
+    const names = Object.keys(selection).map(property => PROPERTY_NAMES[property] ?? property).join(', ');
+    return `<p class="anim-popover-note">Step ${step + 1}: ${text(names)}</p>
+      ${curve('hold', 'Hold', 'Keep this value until the next key, then jump')}
+      ${curve('linear', 'Linear', 'Move to the next key at an even speed')}
+      ${curve('ease-in-out', 'Ease in/out', 'Start slowly and slow down into the next key')}
+      ${item('sheet-key-delete', 'Delete key', refusal(() => deleteKeys(d, edge.id, layer, selection)), 'Remove the keys at this step')}`;
   }
   // Repeat…: Loop or Ping-pong, over the rest of the edge or up to a step.
   function repeatContent(edge, selection) {
@@ -579,13 +613,13 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
       <button class="anim-popover-action" data-repeat-run title="One undo step">Repeat ${steps(start, end)} over ${steps(end + 1, until)}</button>`;
   }
   // The popovers that edit the document.
-  const EDITS = ['cel', 'use', 'repeat'];
-  function openPopover(kind, {x = 0, y = 0, anchor = null, layer = null} = {}) {
+  const EDITS = ['cel', 'use', 'repeat', 'key'];
+  function openPopover(kind, {x = 0, y = 0, anchor = null, layer = null, step = null} = {}) {
     if (!activeEdge() || (EDITS.includes(kind) && !editable())) return;
     // The layer menu's header or button closes the menu it opened.
     if (kind === 'layer' && popover?.kind === 'layer' && popover.layer === layer) { closePopover();return; }
     stop();
-    popover = {kind, x, y, anchor, layer};
+    popover = {kind, x, y, anchor, layer, step};
     renderPopover();
     renderBar();
   }
@@ -603,8 +637,8 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     if (!activeEdge()) { closePopover();return; }
     const {kind} = popover;
     pop.hidden = false;pop.dataset.kind = kind;
-    pop.setAttribute('role', kind === 'cel' ? 'menu' : 'group');
-    pop.setAttribute('aria-label', {cel: 'Cel menu', use: 'Use drawing', repeat: 'Repeat', onion: 'Onion skin settings', more: 'More', light: 'Light table', layer: 'Layer menu'}[kind]);
+    pop.setAttribute('role', kind === 'cel' || kind === 'key' ? 'menu' : 'group');
+    pop.setAttribute('aria-label', {cel: 'Cel menu', use: 'Use drawing', repeat: 'Repeat', onion: 'Onion skin settings', more: 'More', light: 'Light table', layer: 'Layer menu', key: 'Key menu'}[kind]);
     pop.innerHTML = popoverContent(kind);
     if (kind === 'use') for (const canvas of pop.querySelectorAll('[data-use-thumb]')) copyThumbnail(canvas, sheet.thumbnail(Number(canvas.dataset.useThumb)));
     const button = popover.anchor && bar.querySelector(`[data-focus="${popover.anchor}"]`);
@@ -689,7 +723,8 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     else if (is('[data-light-table]')) session.setLightTable(button.dataset.lightTable);
     else if (is('[data-add-layer]')) { if (popover?.kind === 'more') closePopover();addDrawingLayer(); }
     else if (is('[data-clear-cels]')) clearSelected();
-    else if (is('[data-layer-shown],[data-layer-locked],[data-layer-guide],[data-layer-hide],[data-layer-up],[data-layer-down],[data-layer-duplicate],[data-layer-delete]')) layerAction(button, from);
+    else if (is('[data-layer-shown],[data-layer-locked],[data-layer-guide],[data-layer-hide],[data-layer-up],[data-layer-down],[data-layer-duplicate],[data-layer-delete],[data-layer-simplify],[data-layer-bake]')) layerAction(button, from);
+    else if (is('[data-sheet-key-curve],[data-sheet-key-delete]')) keyAction(button, from);
     else if (is('[data-sheet-zoom]')) sheet.zoomBy(Number(button.dataset.sheetZoom));
     else if (is('[data-sheet-mode]')) sheet.setCompact(!sheet.compact);
     else if (is('[data-cel-menu]')) togglePopover('cel', 'cel-menu');
@@ -728,10 +763,19 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     else if (is('[data-layer-hide]')) layerEdit(doc => setLayerHidden(doc, edge.id, id, !contentOf(edge, id)?.hidden));
     else if (is('[data-layer-duplicate]')) layerEdit((doc, g) => duplicateLayer(doc, g, id, {drawings: button.dataset.layerDuplicate}), {select: true});
     else if (is('[data-layer-delete]')) layerEdit((doc, g) => deleteLayer(doc, g, id));
+    else if (is('[data-layer-simplify]')) layerEdit(doc => simplifyKeys(doc, edge.id, id));
+    else if (is('[data-layer-bake]')) layerEdit(doc => bakeTransform(doc, edge.id, id));
     else {
       layerEdit((doc, g) => moveLayer(doc, g, id, index + (is('[data-layer-up]') ? 1 : -1)));
       openPopover('layer', {x: from.x, y: from.y, layer: id});
     }
+  }
+  // An item of the key menu, for the keys at the step it was opened for.
+  function keyAction(button, from) {
+    const edge = activeEdge(), selection = edge && from && keysAt(edge, from.layer, from.step);
+    if (!selection) return;
+    if (button.matches('[data-sheet-key-delete]')) layerEdit(doc => deleteKeys(doc, edge.id, from.layer, selection));
+    else layerEdit(doc => setKeyCurves(doc, edge.id, from.layer, selection, CURVE_PRESETS[button.dataset.sheetKeyCurve]));
   }
   function openReadout() {
     stop();
@@ -754,6 +798,10 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     else if (input.matches('[data-layer-rename]') && popover?.kind === 'layer') {
       const id = popover.layer, name = input.value.trim();
       if (name !== layerById(shownGraph(), id)?.name) layerEdit((d, g) => renameLayer(d, g, id, name));
+    }
+    else if (input.matches('[data-layer-parent]') && popover?.kind === 'layer') {
+      const id = popover.layer;
+      layerEdit((d, g) => setParent(d, g, id, input.value === '' ? null : Number(input.value)));
     }
     else if (input.matches('[data-onion-before],[data-onion-after]')) choose(input.matches('[data-onion-before]') ? 'before' : 'after', input.value === 'none' ? null : input.value === 'loops' ? undefined : input.value === 'all' ? 'all' : Number(input.value));
     if (popover && popover.kind !== 'cel' && pop.contains(input)) renderPopover();

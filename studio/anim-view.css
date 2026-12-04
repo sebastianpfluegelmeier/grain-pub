@@ -462,11 +462,16 @@ label.anim-property { flex-direction: row; color: var(--text); }
 .anim-layer-rename { flex-direction: row; align-items: center; gap: 8px; font-size: 11px; white-space: nowrap; }
 .anim-layer-rename input { flex: 1 1 auto; min-width: 0; width: 160px; padding: 4px 2px; font-size: 12px; text-transform: none; }
 .anim-layer-items { display: grid; grid-template-columns: repeat(2, auto); margin: 0 -12px; }
+.anim-layer-items .anim-layer-rename { display: flex; grid-column: 1 / -1; padding: 4px 12px; }
+.anim-layer-rename select { flex: 1 1 auto; min-width: 0; padding: 4px 16px 4px 4px; font-size: 12px; text-transform: none; }
 .anim-choice .ui-icon { flex: none; }
 .anim-layer-tools { display: inline-flex; align-items: center; gap: 0 4px; }
 .anim-light-choices { align-items: center; }
 .anim-light-label { color: var(--muted); font-size: 11px; white-space: nowrap; }
 .anim-popover-action { align-self: flex-start; font-size: 12px; }
+/* The key menu: which keys it edits, then its items in a column. */
+.anim-popover[data-kind="key"]:not([hidden]) { gap: 0; padding: 4px 0; }
+.anim-popover-note { margin: 0; padding: 4px 12px; color: var(--muted); font-size: 12px; }
 .anim-onion-opacity input { width: 96px; }
 .anim-onion-opacity output { min-width: 4ch; font: 11px var(--mono); }
 /* Use drawing…: 48 px thumbnails, the active layer's numbered first. */
@@ -492,7 +497,7 @@ label.anim-property { flex-direction: row; color: var(--text); }
 .anim-sheet-ruler { position: sticky; top: 0; z-index: 3; grid-column: 2; grid-row: 1; cursor: ew-resize; border-bottom: 1px dotted var(--line); color: var(--muted); font: 10px var(--mono);
   background: var(--bg) repeating-linear-gradient(to right, var(--line) 0 1px, transparent 1px var(--cell)) left bottom / 100% 5px no-repeat; }
 .anim-sheet-ruler span { position: absolute; left: calc(var(--s) * var(--cell)); top: 2px; padding-left: 3px; pointer-events: none; }
-.anim-sheet-header { z-index: 2; display: flex; align-items: center; gap: 0; min-width: 0; padding: 0 4px 0 0; border-bottom: 1px dotted var(--line); color: var(--muted); font-size: 12px; overflow: hidden; }
+.anim-sheet-header { z-index: 3; display: flex; align-items: center; gap: 0; min-width: 0; padding: 0 4px 0 0; border-bottom: 1px dotted var(--line); color: var(--muted); font-size: 12px; overflow: hidden; }
 .anim-sheet-header .anim-kind { display: inline-flex; flex: none; }
 /* A guide's kind icon is a dashed pen. */
 .anim-kind.guide path { stroke-dasharray: 18 14; }
@@ -527,6 +532,11 @@ label.anim-property { flex-direction: row; color: var(--text); }
 .anim-run.pinned .anim-run-number { color: rgb(24, 150, 84); font-weight: 700; }
 .anim-run.outlined { outline: 1px dotted var(--text); outline-offset: 1px; }
 .anim-run-number { flex: none; padding: 0 3px; }
+/* A key's diamond (6.5) sits in the lower half of its cel, over the run and
+   the exposure handle; its box is larger than the diamond for a finger. */
+.anim-sheet-key { position: absolute; z-index: 2; bottom: 0; height: 50%; width: min(calc(var(--cell) - 6px), calc(var(--key) + 10px));
+  left: calc((var(--s) + 0.5) * var(--cell) - min(calc(var(--cell) - 6px), calc(var(--key) + 10px)) / 2); display: flex; align-items: center; justify-content: center; cursor: pointer; }
+.anim-sheet-key::before { content: ""; width: calc(var(--key) * 0.7 + 3px); height: calc(var(--key) * 0.7 + 3px); transform: rotate(45deg); background: var(--accent); border: 1px solid var(--bg); }
 .anim-run-thumb { display: block; flex: none; height: 100%; max-width: calc(100% - 3ch); }
 .anim-run-thumb canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; object-fit: contain; }
 .anim-sheet-playhead, .anim-sheet-selection, .anim-sheet-preview, .anim-sheet-drop { position: absolute; pointer-events: none; }

@@ -16,7 +16,7 @@ import {newAnimation, createHistory, recordEdit, undo, redo, groupByFolder, uniq
   checkAnimationName, nodeById, edgeById, celsOf, resizeAnimation, isVectorDocument, ANCHORS, FORMATS, VECTOR, MAX_FPS, EXTENSION,
   allGraphs, graphById, graphIdOf, graphOfEdge, layerById, defaultLayerId, paintRefusal, beginNewCel, cancelNewCel, newCelEdit,
   inPlaceEdit} from './anim-model.js';
-import {createCompositeCache, flatten, LIGHT_TABLE} from './anim-composite.js';
+import {createCompositeCache, flatten, stepComposite, LIGHT_TABLE} from './anim-composite.js';
 import {createAnimationGraph} from './anim-graph.js';
 import {createAnimationCanvas} from './anim-canvas.js';
 import {createAnimationTimeline} from './anim-timeline.js';
@@ -470,9 +470,12 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     // sliders' values), with a cel being painted shown. With `stage` it is
     // what the stage shows (6.3): guides at 50 %, the light table around the
     // active layer, and no layer whose eye is off. Composites are cached
-    // within 64 MiB; the surface is shared, so never change it.
+    // within 64 MiB; the surface is shared, so never change it. With `doc`,
+    // a scratch copy of the open document (a drag's preview), it is made
+    // from that, uncached.
     composite(request = {}) {
       const complete = compositeRequest(request);
+      if (complete && request.doc) return stepComposite(request.doc, complete);
       return complete && composites.composite(open.doc, complete, editVersion);
     },
     // The S7 entries of the same request, or null.

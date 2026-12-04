@@ -21,13 +21,14 @@ import {surface, createStroke, resetStroke, stamp, stampBrush, BRUSH_TYPES, brus
   copyMasked, clearMasked, pastedMask, moveMasked, replaceColour, REPLACE_SCOPES, replaceTargets, CHANNELS} from './anim-paint.js';
 import {quantizedInverse, transformSurface, transformMask} from './anim-compose.js';
 import {HANDLES, MIN_SCALE, MAX_SCALE, hitRadius, startTransform, transformMatrix, handlePositions, hitHandle, onPivot, beginDrag, dragTransform,
-  flipTransform, turnTransform} from './anim-handles.js';
+  flipTransform, turnTransform, mapPoint, unmapPoint} from './anim-handles.js';
 import {createColourPicker} from './anim-colour.js';
 import {poolOrder} from './anim-format.js';
 import {edgeById, celsOf, blankFrame, tweenSpan, tweenEdge, graphOfEdge, graphIdOf, layerById, layerLabel} from './anim-model.js';
 import {drawingUses, makeUnique} from './anim-cels.js';
 import {compositeOf} from './anim-composite.js';
-import {worldMatrix} from './anim-motion.js';
+import {worldMatrix, transformLayer, movePivot as moveLayerPivot, opaqueCentre, liftToLayer} from './anim-motion.js';
+import {layerValue} from './anim-layers.js';
 import {icon} from './icons.js';
 
 export const ZOOM_MIN = 0.1;
@@ -68,13 +69,14 @@ const TEXT_TARGETS = 'input,textarea,select,[contenteditable],dialog';
 //   shapes draw in the box between the two corners, which Constrain and From
 //   centre reshape; `outline` is their Filled or Outline choice.
 // - fill, replace and wand act on a tap; pick, select, lasso, transform,
-//   shift and action have their own handling below.
+//   layer, shift and action have their own handling below.
 // `paint` tools erase with the right button (unless `noErase`) and pick a
 // colour with Alt. `mirror` tools paint again across the mirror axes.
 // `options` lists the controls shown in the options bar: type, size, shape,
 // opacity, density (dither), pixel-perfect, lock (lock transparency),
 // fill-style, box, tolerance, contiguous, replace-scope, lasso, selection
-// (modes, all, none, invert), clipboard, transform and tween.
+// (modes, all, none, invert), clipboard, transform, layer (Move layer) and
+// tween.
 export const TOOL_GROUPS = [
   {id: 'brushes', label: 'Brushes'},
   {id: 'shapes', label: 'Shapes and fill'},
@@ -109,6 +111,8 @@ export const TOOLS = [
   {id: 'select', group: 'frame', label: 'Rectangle select', key: 'M', icon: 'selection', kind: 'select', options: SELECTION_OPTIONS},
   {id: 'lasso', group: 'frame', label: 'Lasso', key: 'Q', icon: 'lasso', kind: 'lasso', options: ['lasso', ...SELECTION_OPTIONS]},
   {id: 'wand', group: 'frame', label: 'Magic wand', key: 'W', icon: 'magic-wand', kind: 'wand', options: ['tolerance', 'contiguous', ...SELECTION_OPTIONS]},
+  {id: 'move-layer', group: 'frame', label: 'Move layer', key: 'V', icon: 'cursor', kind: 'layer', options: ['layer'],
+    hint: 'Drag to move the active layer at this step; the corners scale, the round handle turns, the crosshair moves the pivot (double-tap it to centre it). Each drag keys this step, one undo step.'},
   {id: 'transform', group: 'frame', label: 'Transform selection', key: 'T', icon: 'bounding-box', kind: 'transform', options: ['transform']},
   {id: 'shift', group: 'frame', label: 'Shift the frame', icon: 'arrows-move', kind: 'shift', options: []},
   {id: 'tween', group: 'frame', label: 'Tween', icon: 'tween', kind: 'action', options: ['tween']},
@@ -139,6 +143,9 @@ const TAP_LAND_MS = 150, TAP_LIFT_MS = 300, TAP_TRAVEL = 10;
 // than TOUCH_DRAW_THRESHOLD, grabs the pivot even where the box is too small
 // on screen for a plain press to (anim-handles.js pivotGrabbable).
 export const PIVOT_HOLD_MS = 500;
+// Two taps on the Move layer tool's crosshair within this many milliseconds
+// centre the pivot on the drawing.
+const PIVOT_DOUBLE_TAP_MS = 300;
 // The marching ants step every this many milliseconds while a selection
 // shows. An outline of more segments than ANTS_MAX_SEGMENTS would slow every
 // paint of a tablet (some 50 ms each at 5000), so it is drawn as a tint.
@@ -244,7 +251,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     </div>
     <div class="anim-stage-column">
       <div class="anim-stage" data-stage>
-        <canvas class="anim-display" tabindex="0" role="application" aria-label="Drawing canvas. B pen, E eraser, L line, R rectangle, U ellipse, G fill, I eyedropper, M select, Q lasso, W magic wand, T transform selection. Right-click erases, Alt-click takes a colour, Shift adds to a selection and Alt subtracts, hold Space and drag to pan."></canvas>
+        <canvas class="anim-display" tabindex="0" role="application" aria-label="Drawing canvas. B pen, E eraser, L line, R rectangle, U ellipse, G fill, I eyedropper, M select, Q lasso, W magic wand, T transform selection, V move layer. Right-click erases, Alt-click takes a colour, Shift adds to a selection and Alt subtracts, hold Space and drag to pan."></canvas>
         <p class="anim-stage-empty" hidden></p>
         <p class="anim-stage-notice" data-stage-notice role="status" hidden><span data-notice-text></span><button type="button" data-make-unique hidden title="Give this hold its own copy of the drawing">Make unique</button></p>
       </div>
@@ -387,6 +394,41 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     if (usesMemo.version !== docVersion) usesMemo = {version: docVersion, map: drawingUses(doc())};
     return Math.max(0, (usesMemo.map.get(id)?.length ?? 1) - 1);
   }
+  // The Move layer tool (6.5) shows the composite, so the active layer's
+  // drawing is never shown untransformed for it.
+  const movingLayer = () => tool().kind === 'layer';
+  // What the active layer is to the Move layer tool at the step: its
+  // transform `t` as anim-handles.js takes it (the values shown, shares
+  // included, and the pivot), the box its handles go around (the opaque
+  // bounds of its drawing, else the canvas) and the world matrix of its
+  // parent, which `t` lives in (null without one). Kept like stageMode.
+  let layerMemo = {key: null, value: null};
+  function layerState() {
+    const d = doc(), f = session.frame;
+    if (!d || !f || preview) return null;
+    const graph = graphOfEdge(d, f.edge), layer = graph && layerById(graph, f.layer), edge = edgeById(d, f.edge);
+    if (!layer || !edge) return null;
+    const graphId = graphIdOf(d, graph), parameters = session.graphParameters?.(graphId) ?? {};
+    const key = `${docVersion}|${f.edge}|${f.index}|${f.layer}|${JSON.stringify(Object.entries(parameters))}`;
+    if (layerMemo.key === key) return layerMemo.value;
+    const value = property => layerValue(d, layer, property, edge, f.index, parameters);
+    const t = {x: value('x'), y: value('y'), rotation: value('rotation'), scale_x: value('scale_x'), scale_y: value('scale_y'),
+      pivot: layer.pivot ? [...layer.pivot] : [d.width / 2, d.height / 2]};
+    const outer = layer.parent === null || layer.parent === undefined ? null : layerById(graph, layer.parent);
+    const data = f.id === null ? null : d.pixels.get(f.id), mask = data && drawnMask(surface(d.format, d.width, d.height, data));
+    const box = (mask && maskBounds(mask, d.width)) ?? {x: 0, y: 0, w: d.width, h: d.height};
+    layerMemo = {key, value: {graphId, layer: layer.id, label: layerLabel(graph, layer), edge: edge.id, step: f.index, parameters, t, box,
+      parent: outer ? worldMatrix(d, graph, outer, edge, f.index, parameters) : null}};
+    return layerMemo.value;
+  }
+  // A pointer position in the space the layer's transform lives in (its
+  // parent's), or null under a parent scaled to nothing; and the screen
+  // pixels per pixel of that space, for the hit radii.
+  function layerPoint(p, s) {
+    const cx = (p.sx - view.x) / view.k, cy = (p.sy - view.y) / view.k;
+    return s.parent ? unmapPoint(s.parent, cx, cy) : {x: cx, y: cy};
+  }
+  const layerZoom = s => view.k * (s.parent ? Math.sqrt(Math.abs(s.parent[0] * s.parent[3] - s.parent[1] * s.parent[2])) : 1);
   // What the stage says about the active layer (6.3): that it is drawn
   // untransformed, why it takes no paint, or that its drawing is shown at
   // other places too, with Make unique. Shown over the stage's top edge.
@@ -394,8 +436,8 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     const parts = [];
     let shared = false;
     if (ready()) {
-      const mode = stageMode(), refused = session.paintRefusal(), id = drawingOnShow();
-      if (mode.kind === 'untransformed') parts.push(`Drawing ${mode.label} untransformed: it is rotated or scaled at this step.`);
+      const mode = stageMode(), refused = movingLayer() ? null : session.paintRefusal(), id = drawingOnShow();
+      if (mode.kind === 'untransformed' && !movingLayer()) parts.push(`Drawing ${mode.label} untransformed: it is rotated or scaled at this step.`);
       if (refused) parts.push(refused);
       else if (id !== null && session.frame.layer !== null) {
         const count = places(id);
@@ -425,8 +467,9 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     const d = doc(), f = floatPending() ? currentFloat() : null;
     if (previewEmpty()) return blankSurface(d);
     if (preview) return surfaceOf(frameId());
+    if (gesture?.type === 'layer') { const moved = layerPreview(gesture);if (moved) return moved; }
     const floating = f ? surface(d.format, d.width, d.height, floatView(f).data) : null;
-    if (stageMode().kind === 'untransformed') {
+    if (stageMode().kind === 'untransformed' && !movingLayer()) {
       const id = session.pending?.id ?? drawingOnShow();
       return floating ?? (id !== null ? surfaceOf(id) : null) ?? blankSurface(d);
     }
@@ -752,7 +795,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     const ants = shownMask && outlineOf(shownMask, d).length <= ANTS_MAX_SEGMENTS;
     if (ants) marchingAnts(ctx, outlineOf(shownMask, d));
     else if (shownMask) drawTint(ctx, shownMask, d, x, y, w, h);
-    if (f) drawHandles(ctx, f);
+    if (f) drawHandles(ctx, f.t, f.box, {grabbed: gesture?.type === 'handle' && gesture.drag?.handle === 'pivot'});
     if (g?.type === 'marquee' && g.rect) outline(ctx, [[g.rect.x, g.rect.y, g.rect.x + g.rect.w, g.rect.y + g.rect.h]], true);
     if (g?.type === 'lasso') pathOverlay(ctx, g.points, true, []);
     if (polygon || g?.type === 'corner') {
@@ -762,7 +805,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       pathOverlay(ctx, corners, false, corners);
     }
     const marked = snapMark && snapActive();
-    if (hover && !sizing && !gesture?.type?.match?.(/pan|marquee|move/) && paintable() && !(marked && tool().box) && !['lasso', 'transform'].includes(tool().kind)) {
+    if (hover && !sizing && !gesture?.type?.match?.(/pan|marquee|move/) && paintable() && !(marked && tool().box) && !['lasso', 'transform', 'layer'].includes(tool().kind)) {
       const t = tool();
       const cells = t.kind === 'stroke' || (t.kind === 'drag' && t.id === 'line') ? footprint(brushSize(), shapeOf(t)) : footprint(1);
       outline(ctx, footprintEdges(cells, hover.x, hover.y), false);
@@ -778,6 +821,12 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       ctx.lineWidth = 1.5;ctx.strokeStyle = '#f4f2e8';ctx.stroke();
     }
     ctx.restore();
+    // The Move layer tool's handles, where the composite shows the layer.
+    const moving = !preview && movingLayer() && ready() ? layerState() : null;
+    if (moving) {
+      const g = gesture?.type === 'layer' ? gesture : null;
+      drawHandles(ctx, g ? g.now : moving.t, moving.box, {matrix: moving.parent, zoom: layerZoom(moving), grabbed: g?.drag.handle === 'pivot'});
+    }
     if (ants) marchAnts();
   }
   // The outline of a selection mask, kept for the mask it was made from:
@@ -967,6 +1016,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
           <button data-cut title="Cut the selection (${shortcut('X')})" ${selection && editable() ? '' : 'disabled'}>Cut</button>
           <button data-paste title="Paste into this frame (${shortcut('V')})" ${canPaste() ? '' : 'disabled'}>Paste</button>
           <button data-clear title="Clear the selected pixels (Delete)" ${selection && editable() ? '' : 'disabled'}>Clear</button>
+          <button data-lift title="Lift to layer: move the selected pixels into a new layer above this one, which carries it, so the part can move on its own" ${selection && editable() ? '' : 'disabled'}>Lift to layer</button>
         </span>`);
       }
       if (options.includes('transform')) {
@@ -986,6 +1036,9 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
           parts.push(`<label class="anim-option" title="${name} as a percentage of the original"><span class="anim-option-name" data-symbol="${symbol}">${name}</span><input type="number" data-float-scale="${axis}" step="1" inputmode="decimal" aria-label="${name} in percent" ${off}>%</label>`);
         }
         parts.push(`<span class="anim-option anim-choices" role="group" aria-label="Transform options"><button data-float-option="snapAngle" title="Turn in steps of 15°">Snap 15°</button><button data-float-option="freeScale" title="Free scale: the corners scale width and height separately">Free scale</button></span>`);
+      }
+      if (options.includes('layer')) {
+        parts.push(`<span class="anim-option anim-choices" role="group" aria-label="Move layer options"><button data-float-option="snapAngle" title="Turn in steps of 15°">Snap 15°</button><button data-float-option="freeScale" title="Free scale: the corners scale width and height separately">Free scale</button></span>`);
       }
       if (options.includes('tween')) {
         parts.push(`<label class="anim-option" title="Dissolve flips whole pixels from one drawing to the other; blend mixes every channel">Tween<select data-tween-mode ${disabled}>${TWEEN_MODES.map(mode => `<option value="${mode}">${mode}</option>`).join('')}</select></label>
@@ -1389,11 +1442,96 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     const f = g.float, t = wrapRotation(f.t);
     f.t = sameTransform(t, g.before) ? g.before : sameTransform(t, f.start) ? f.start : t;
   }
-  // The box, the handles and the pivot over the float, in screen pixels of a
-  // fixed size: squares on the corners and sides, a circle on its stalk above
-  // the top side, and a ring with a cross on the pivot.
-  function drawHandles(ctx, f) {
-    const {x, y, k} = view, at = handlePositions(f.t, f.box, k), screen = point => [x + point.x * k, y + point.y * k];
+  // Move layer (6.5): a press inside the box (or away from every handle)
+  // moves the active layer, the round handle turns it, the corners scale it
+  // and the sides scale one axis, about its pivot; the crosshair moves the
+  // pivot. Nothing changes during the drag, which the stage previews from a
+  // scratch copy of the document; the release records one undo step. A
+  // press on the crosshair inside a box too small to grab it there moves the
+  // layer, unless it is held still for PIVOT_HOLD_MS.
+  function beginLayer(event, p) {
+    const s = layerState(), point = s && layerPoint(p, s);
+    if (!s || event.button === 2) return false;
+    if (!point) { message(`The parent of ${s.label} is scaled to nothing here, so ${s.label} cannot be moved`);requestDraw();return false; }
+    if (session.layerView(s.layer, s.graphId).locked) { message('The layer is locked.');requestDraw();return false; }
+    onInteract();
+    const reach = {zoom: layerZoom(s), radius: hitRadius(event.pointerType)}, onCross = onPivot(s.t, point, reach);
+    const handle = event.pivot ? 'pivot' : hitHandle(s.t, s.box, point, reach) ?? (onCross ? 'pivot' : 'move');
+    gesture = {type: 'layer', pointerId: event.pointerId, pointerType: event.pointerType, state: s, before: s.t, now: s.t, point, onCross,
+      origin: {x: event.clientX, y: event.clientY}, hold: handle === 'move' && onCross && !event.pivot, drag: beginDrag(s.t, s.box, handle, point)};
+    if (gesture.hold && event.pointerType !== 'touch') {
+      const g = gesture;
+      clearTimeout(holdTimer);
+      holdTimer = setTimeout(() => {
+        holdTimer = null;
+        if (gesture !== g || !g.hold) return;
+        g.hold = false;g.now = g.before;g.drag = beginDrag(g.before, s.box, 'pivot', g.point);
+        requestDraw();
+      }, PIVOT_HOLD_MS);
+    }
+    requestDraw();
+    return true;
+  }
+  // The edit a Move layer drag makes, or null for one that changed nothing:
+  // the changed values keyed at the step by their change (transformLayer),
+  // or the pivot moved keeping the pose (movePivot).
+  function layerEdit(g, d = doc()) {
+    const s = g.state, {before, now} = g;
+    if (g.drag.handle === 'pivot') {
+      return now.pivot[0] === before.pivot[0] && now.pivot[1] === before.pivot[1] ? null : moveLayerPivot(d, s.graphId, s.layer, now.pivot);
+    }
+    const by = {};
+    for (const property of ['x', 'y', 'rotation', 'scale_x', 'scale_y']) if (now[property] !== before[property]) by[property] = now[property] - before[property];
+    if (!Object.keys(by).length) return null;
+    const label = g.drag.handle === 'move' ? 'Move layer' : g.drag.handle === 'rotate' ? 'Turn layer' : 'Scale layer';
+    return transformLayer(d, s.edge, s.layer, s.step, {by}, {parameters: s.parameters, snap: settings.snapAngle, label});
+  }
+  // The stage during a drag: the composite of a copy of the document with
+  // the edit made, which shares the drawings. Null when nothing moved.
+  function layerPreview(g) {
+    const key = JSON.stringify(g.now);
+    if (g.preview?.key === key) return g.preview.surface;
+    let shown = null;
+    try {
+      const edit = g.drag.handle === 'pivot' ? null : layerEdit(g);
+      if (edit) {
+        const {pixels, ...meta} = doc(), scratch = structuredClone(meta);
+        scratch.pixels = pixels;
+        edit.change(scratch);
+        shown = session.composite({stage: true, doc: scratch});
+      }
+    } catch { shown = null; }
+    g.preview = {key, surface: shown};
+    return shown;
+  }
+  // The end of a Move layer drag. A tap on the crosshair, twice within
+  // PIVOT_DOUBLE_TAP_MS, centres the pivot on the drawing's opaque bounds.
+  let pivotTap = 0;
+  function commitLayer(g) {
+    clearTimeout(holdTimer);
+    const s = g.state;
+    try {
+      let edit = layerEdit(g);
+      if (!edit && g.onCross) {
+        if (Date.now() - pivotTap > PIVOT_DOUBLE_TAP_MS) { pivotTap = Date.now();return; }
+        pivotTap = 0;
+        const centre = opaqueCentre(doc(), s.edge, s.layer, s.step);
+        if (!centre) { message('This cel is empty: there is nothing to centre the pivot on.');return; }
+        edit = moveLayerPivot(doc(), s.graphId, s.layer, centre);
+      }
+      if (!edit) return;
+      session.edit(edit.change, edit);
+      message(edit.status ?? '');
+    } catch (error) { message(error.message || String(error)); }
+  }
+  // The box, the handles and the pivot of transform `t` around `box`, in
+  // screen pixels of a fixed size: squares on the corners and sides, a
+  // circle on its stalk above the top side, and a ring with a cross on the
+  // pivot. `matrix` maps the space `t` lives in to the canvas (a parent's
+  // world matrix for the Move layer tool).
+  function drawHandles(ctx, t, box, {matrix = null, zoom = view.k, grabbed = false} = {}) {
+    const {x, y, k} = view, at = handlePositions(t, box, zoom);
+    const screen = point => { const q = matrix ? mapPoint(matrix, point.x, point.y) : point;return [x + q.x * k, y + q.y * k]; };
     const coarse = Boolean(globalThis.matchMedia?.('(pointer: coarse)').matches), half = coarse ? 7 : 4;
     let ring = coarse ? 10 : 7;
     const marker = () => { ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';ctx.fill();ctx.lineWidth = 1;ctx.strokeStyle = 'rgba(0, 0, 0, 0.9)';ctx.stroke(); };
@@ -1411,7 +1549,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     const [rx, ry] = screen(at.rotate);
     ctx.beginPath();ctx.arc(rx, ry, half + 1, 0, Math.PI * 2);marker();
     // A grabbed crosshair grows, so it shows around a fingertip.
-    const [px, py] = screen(at.pivot), grabbed = gesture?.type === 'handle' && gesture.drag?.handle === 'pivot';
+    const [px, py] = screen(at.pivot);
     if (grabbed) ring = Math.round(ring * 1.8);
     ctx.beginPath();
     ctx.arc(px, py, ring, 0, Math.PI * 2);
@@ -1424,11 +1562,13 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   // direction from the centre, so they stay right on a turned box.
   const RESIZE_CURSORS = ['ew-resize', 'nwse-resize', 'ns-resize', 'nesw-resize'];
   function handleCursor(p, pointerType) {
-    const f = currentFloat(), handle = f && hitHandle(f.t, f.box, {x: p.fx, y: p.fy}, {zoom: view.k, radius: hitRadius(pointerType)});
-    if (!handle) return '';
+    const s = movingLayer() && ready() ? layerState() : null, f = s ? null : currentFloat();
+    const box = s ? {t: s.t, box: s.box, point: layerPoint(p, s), zoom: layerZoom(s)} : f && {t: f.t, box: f.box, point: {x: p.fx, y: p.fy}, zoom: view.k};
+    const handle = box?.point && hitHandle(box.t, box.box, box.point, {zoom: box.zoom, radius: hitRadius(pointerType)});
+    if (!handle) return s ? 'move' : '';
     if (handle === 'move' || handle === 'pivot') return 'move';
     if (handle === 'rotate') return 'grab';
-    const at = handlePositions(f.t, f.box, view.k), angle = Math.atan2(at[handle].y - at.centre.y, at[handle].x - at.centre.x);
+    const at = handlePositions(box.t, box.box, box.zoom), angle = Math.atan2(at[handle].y - at.centre.y, at[handle].x - at.centre.x);
     return RESIZE_CURSORS[((Math.round(angle / (Math.PI / 4)) % 4) + 4) % 4];
   }
 
@@ -1587,6 +1727,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     const erase = Boolean(t.erase) || event.button === 2;
     if (erase && t.noErase) return false;
     if (t.kind === 'action') return false;
+    if (t.kind === 'layer') return beginLayer(event, p);
     // The eyedropper takes colours from any layer; the other tools need a
     // layer that takes paint (6.3), and most of them a drawing.
     const refused = t.kind === 'pick' ? null : session.paintRefusal();
@@ -1717,6 +1858,10 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       } else if (g.type === 'handle') {
         if (g.hold && Math.hypot(item.clientX - g.origin.x, item.clientY - g.origin.y) >= TOUCH_DRAW_THRESHOLD) g.hold = false;
         if (g.drag) g.float.t = dragTransform(g.drag, {x: p.fx, y: p.fy}, {snap: settings.snapAngle, free: settings.freeScale});
+      } else if (g.type === 'layer') {
+        if (g.hold && Math.hypot(item.clientX - g.origin.x, item.clientY - g.origin.y) >= TOUCH_DRAW_THRESHOLD) g.hold = false;
+        const point = layerPoint(p, g.state);
+        if (point) g.now = dragTransform(g.drag, point, {snap: settings.snapAngle, free: settings.freeScale});
       }
       hover = {x: p.x, y: p.y, fx: p.fx, fy: p.fy};
     }
@@ -1764,6 +1909,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     } else if (g.type === 'lasso') applySelection(lassoMask(doc().width, doc().height, g.points), g.mode);
     else if (g.type === 'corner') addCorner(g.point, g.mode, g.pointerType);
     else if (g.type === 'handle') endHandleDrag(g);
+    else if (g.type === 'layer') commitLayer(g);
     else if (g.type === 'pick' && tool().kind === 'pick') setTool(previousTool);
     requestDraw();renderOptions();
   }
@@ -1823,8 +1969,9 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   // drag when PIVOT_HOLD_MS have passed, unless more fingers came or it moved.
   function holdTouch() {
     const start = touch.start, f = tool().kind === 'transform' && !touch.blockDrawing ? currentFloat() : null;
-    const p = f && locate(start);
-    if (!f || !holdsPivot(f, {x: p.fx, y: p.fy}, 'touch')) return;
+    const p = f && locate(start), s = movingLayer() && !touch.blockDrawing && ready() ? layerState() : null, point = s && layerPoint(locate(start), s);
+    const held = f ? holdsPivot(f, {x: p.fx, y: p.fy}, 'touch') : Boolean(point) && onPivot(s.t, point, {zoom: layerZoom(s), radius: hitRadius('touch')});
+    if (!held) return;
     touch.hold = setTimeout(() => {
       touch.hold = null;
       if (touch.mode !== 'pending' || touch.start !== start || gesture) return;
@@ -1959,7 +2106,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     const p = locate(event), ends = snapActive() ? shapeEnds(p) : null;
     hover = ends?.to ?? {x: p.x, y: p.y, fx: p.fx, fy: p.fy};
     snapMark = ends?.mark ?? null;
-    if (tool().kind === 'transform') display.style.cursor = spaceHeld ? '' : handleCursor(p, event.pointerType);
+    if (tool().kind === 'transform' || movingLayer()) display.style.cursor = spaceHeld ? '' : handleCursor(p, event.pointerType);
     showPosition(p);
     requestDraw();
   });
@@ -2045,6 +2192,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     else if (button.matches('[data-cut]')) cutSelection();
     else if (button.matches('[data-paste]')) pasteClipboard();
     else if (button.matches('[data-clear]')) clearSelection();
+    else if (button.matches('[data-lift]')) liftSelection();
     else if (button.matches('[data-tween-run]')) tween();
     else if (button.dataset.float === 'apply') applyFloat();
     else if (button.dataset.float === 'cancel') cancelFloat();
@@ -2147,6 +2295,29 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     editFrame(frameId(), s => clearMasked(s, mask));
     requestDraw();
     return true;
+  }
+  // Lift to layer (7.3): the selected pixels of the drawing go into a new
+  // layer directly above, parented to this one, as one undo step, and the
+  // new layer becomes active.
+  function liftSelection() {
+    settleFloat();
+    const f = session.frame, mask = currentMask();
+    if (!editable() || !mask || !f) return false;
+    onInteract();
+    try {
+      const edit = liftToLayer(doc(), f.edge, f.layer, f.index, mask);
+      const result = session.edit(edit.change, edit);
+      if (result === undefined) return false;
+      paintVersion++;
+      session.selectLayer(result.layer);
+      const graph = graphOfEdge(doc(), f.edge), others = edit.places ? `; the drawing changed at its ${edit.places} other place${edit.places === 1 ? '' : 's'} too` : '';
+      message(`Lifted into ${layerLabel(graph, layerById(graph, result.layer))}${others}.`);
+      requestDraw();renderOptions();
+      return true;
+    } catch (error) {
+      message(error.message || String(error));
+      return false;
+    }
   }
   function cutSelection() {
     if (!editable() || !copySelection()) return false;
@@ -2358,6 +2529,14 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       return f && {box: {...f.box}, ...f.t, pivot: [...f.t.pivot], pending: floatPending()};
     },
     setFloating: setFloatTransform,
+    // Move layer, while its tool is active: the active layer's transform at
+    // the step as its handles use it, {x, y, rotation, scale_x, scale_y,
+    // pivot}, the box they go around and the world matrix of its parent
+    // (null without one), or null.
+    get layerHandles() {
+      const s = movingLayer() && ready() ? layerState() : null;
+      return s && {...s.t, pivot: [...s.t.pivot], box: {...s.box}, parent: s.parent && [...s.parent]};
+    },
     flipFloating: flipFloat,
     turnFloating: turnFloat,
     applyFloating: applyFloat,
@@ -2377,6 +2556,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     cut: cutSelection,
     paste: pasteClipboard,
     clear: clearSelection,
+    lift: liftSelection,
     transform,
     // Shows a frame read-only, without onion skin, for the playback preview
     // (6.7): a frame id, or `{frame}` where a frame of null shows the empty
@@ -2390,7 +2570,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     },
     get previewing() { return Boolean(preview); },
     // True while a gesture is changing pixels that are not recorded yet.
-    get drawing() { return Boolean(gesture) && !['pan', 'marquee', 'pick', 'lasso', 'corner', 'handle'].includes(gesture.type); },
+    get drawing() { return Boolean(gesture) && !['pan', 'marquee', 'pick', 'lasso', 'corner', 'handle', 'layer'].includes(gesture.type); },
     // The frame id on show, or null for nothing or the empty output.
     get shownFrame() { return previewEmpty() ? null : frameId(); },
     // What the stage shows (6.3): {mode, pixels, notice}, where `mode` is
