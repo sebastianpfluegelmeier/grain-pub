@@ -423,21 +423,44 @@ export function moveKeysBy(doc, edgeId, layerId, selection, delta) {
     const {edge, layer} = edgeLayer(d, edgeId, layerId);
     if (!Number.isInteger(delta)) fail('Keys move by whole steps');
     const entry = contentOf(edge, layer.id), chosen = selectionOf(layer, entry, selection);
-    let low = -Infinity, high = Infinity;
-    for (const [property, times] of chosen) {
-      const track = entry.tracks[property];
-      track.forEach((key, index) => {
-        if (!times.has(key.t)) return;
-        const before = track[index - 1], after = track[index + 1];
-        low = Math.max(low, (before && !times.has(before.t) ? before.t + 1 : 0) - key.t);
-        high = Math.min(high, (after && !times.has(after.t) ? after.t - 1 : edge.steps - 1) - key.t);
-      });
-    }
+    const [low, high] = moveLimits(edge, entry, chosen);
     const move = Math.max(low, Math.min(high, delta));
     if (move === 0) return unchanged({delta: 0});
     const next = new Map(chosen.map(([property, times]) => [property, entry.tracks[property].map(key => ({...key, t: times.has(key.t) ? key.t + move : key.t}))]));
     return {edges: [edge.id], apply: () => { applyTracks(edge, layer, next);return {delta: move}; }};
   });
+}
+
+// How far the chosen keys may move, [low, high] in whole steps: to the
+// edge's ends and up to the nearest unselected key.
+function moveLimits(edge, entry, chosen) {
+  let low = -Infinity, high = Infinity;
+  for (const [property, times] of chosen) {
+    const track = entry.tracks[property];
+    track.forEach((key, index) => {
+      if (!times.has(key.t)) return;
+      const before = track[index - 1], after = track[index + 1];
+      low = Math.max(low, (before && !times.has(before.t) ? before.t + 1 : 0) - key.t);
+      high = Math.min(high, (after && !times.has(after.t) ? after.t - 1 : edge.steps - 1) - key.t);
+    });
+  }
+  return [low, high];
+}
+
+// The move a drag of the selected keys by `delta` steps makes (moveKeysBy
+// clamps it the same way), for the dope sheet to show while it is dragged.
+export function keyMoveFor(doc, edgeId, layerId, selection, delta) {
+  const {edge, layer} = edgeLayer(doc, edgeId, layerId), entry = contentOf(edge, layer.id);
+  const [low, high] = moveLimits(edge, entry, selectionOf(layer, entry, selection));
+  return Math.max(low, Math.min(high, delta));
+}
+
+// The keys a layer has at one step on an edge, as a selection
+// ({x: [step], ...}), or null without any: what a key's diamond stands for.
+export function keysAtStep(doc, edgeId, layerId, step) {
+  const edge = edgeById(doc, edgeId), tracks = (edge && contentOf(edge, layerId)?.tracks) ?? {}, selection = {};
+  for (const [property, track] of Object.entries(tracks)) if (track.some(key => key.t === step)) selection[property] = [step];
+  return Object.keys(selection).length ? selection : null;
 }
 
 // Copy keys at the playhead (6.5): the selected keys as a clip, their times

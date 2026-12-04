@@ -18,12 +18,12 @@
 // scrollbars, so Compact stays as tall as 6.1 says.
 
 import {edgeById, graphOfEdge, graphIdOf, graphById, layerById, layerLabel, defaultLayerId, contentOf} from './anim-model.js';
-import {clipEdgeLabel} from './anim-subgraphs.js';
+import {clipEdgeLabel, clipTimingLabel} from './anim-subgraphs.js';
 import {MAX_EDGE_FRAMES} from './anim-format.js';
-import {celRuns, drawingUses, runAt, holdBy, moveSteps, moveCels, deleteSteps, moveLayer} from './anim-cels.js';
+import {celRuns, drawingUses, runAt, holdBy, moveSteps, moveCels, deleteSteps, moveLayer, CLIP_MODES} from './anim-cels.js';
 import {surface, toRGBA, shrinkRGBA, checksum} from './anim-paint.js';
 import {PEN_PALM_REJECTION_MS} from './anim-canvas.js';
-import {PROPERTY_NAMES} from './anim-motion.js';
+import {PROPERTY_NAMES, keysAtStep, keyMoveFor, moveKeysBy} from './anim-motion.js';
 import {icon} from './icons.js';
 
 // The sizes of 6.1 in px, for a fine and a coarse pointer. `zoom` limits the
@@ -403,7 +403,8 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
   function clipBars(d, e, layer) {
     const entry = contentOf(e, layer.id), child = graphById(d, layer.graph), played = child?.edges.find(other => other.id === entry?.edge);
     if (!entry || !played) return '';
-    const label = text(`${child.name} › ${clipEdgeLabel(child, played)}`), bars = [];
+    const timing = clipTimingLabel(CLIP_MODES.includes(entry.generator?.mode) ? entry.generator : null);
+    const label = text(`${child.name} › ${clipEdgeLabel(child, played)}${timing ? ` · ${timing}` : ''}`), bars = [];
     entry.cels.forEach((cel, step) => {
       if (cel === null) return;
       const last = bars.at(-1);
@@ -422,7 +423,7 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
       for (const key of track) steps.set(key.t, [...steps.get(key.t) ?? [], PROPERTY_NAMES[property] ?? property]);
     }
     return [...steps].sort((a, b) => a[0] - b[0]).map(([t, names]) =>
-      `<span class="anim-sheet-key" data-sheet-key data-step="${t}" style="--s:${t}" title="Key at step ${t + 1}: ${text(names.join(', '))}. Tap for the key menu"></span>`).join('');
+      `<span class="anim-sheet-key" data-sheet-key data-step="${t}" style="--s:${t}" title="Key at step ${t + 1}: ${text(names.join(', '))}. Tap for the key menu; drag to move it (a finger holds it first)"></span>`).join('');
   }
   // The marks over the rows: the current step, the selection, the outlines
   // of the selected run's drawing elsewhere, the exposure handle, and what a
@@ -671,6 +672,9 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
       return;
     }
     if (g.held) {
+      // A long press on a key's diamond, then a drag, moves the key.
+      if (!g.mode && far && g.key !== undefined && editable()) startKeyDrag(g);
+      if (g.mode === 'key') { dragKey(g, event);return; }
       if (!g.mode && far && g.kind === 'cell' && editable()) { g.mode = 'pick';g.grab = clamp(g.place.step - bounds().start, 0, bounds().end - bounds().start); }
       // A long press on a header that then moves away opens nothing.
       if (!g.mode && far && g.kind !== 'cell') g.mode = 'away';
@@ -684,6 +688,9 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     }
     if (g.kind !== 'cell') return;
     const place = locate(event);
+    // The mouse and the Pencil drag a key's diamond at once.
+    if (g.key !== undefined && editable() && !g.mode && (far || place.step !== g.place.step)) startKeyDrag(g);
+    if (g.mode === 'key') { dragKey(g, event);return; }
     if (!g.mode && (far || place.step !== g.place.step || place.layer !== g.place.layer)) {
       g.mode = 'select';clearTimeout(g.timer);
       if (g.deferred) { g.deferred = false;selectCell(g.place.layer, g.place.step); }
@@ -700,7 +707,8 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     clearTimeout(g.timer);
     gesture = null;
     unlisten();
-    if (event.type === 'pointercancel') { mark();return; }
+    // A cancelled key drag puts the diamond back.
+    if (event.type === 'pointercancel') { if (g.mode === 'key') { g.delta = 0;dropKey(g); } else mark();return; }
     if (g.kind === 'handle') {
       // The handle's hit area reaches into the cells on either side of the
       // edge, so a press on it that neither moved nor changed the hold is a
@@ -712,6 +720,7 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     }
     if (g.kind === 'header') { releaseHeader(g, event);return; }
     if (g.kind !== 'cell') { mark();return; }
+    if (g.mode === 'key') { dropKey(g);return; }
     // A long press released over the picked-up cels, without having shown a
     // place to drop them, is a long press: the cel menu opens.
     if (g.mode === 'pick') { if (g.drop) moveTo(g.drop.at);else if (g.aimed) mark();else { mark();openMenu(event); }return; }
@@ -719,6 +728,32 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     if (g.mode) { mark();return; }
     if (g.key !== undefined) { keyMenu(g, event);return; }
     tap(g, event);
+  }
+  // Key drags (6.2): the keys a diamond stands for move by whole steps, as
+  // far as the edge's ends and the neighbouring keys allow (keyMoveFor), and
+  // the release makes the move one undo step.
+  const diamondOf = g => grid.querySelector(`[data-sheet-lane][data-layer="${g.place.layer}"] [data-sheet-key][data-step="${g.key}"]`);
+  function startKeyDrag(g) {
+    clearTimeout(g.timer);
+    g.selection = keysAtStep(doc(), edge().id, g.place.layer, g.key);
+    g.mode = g.selection ? 'key' : 'away';g.delta = 0;
+    if (g.selection) { onStop();diamondOf(g)?.classList.add('moving'); }
+  }
+  function dragKey(g, event) {
+    const wanted = Math.round((event.clientX - g.x0 + sheet.scrollLeft - g.left) / cellSize());
+    let delta = 0;
+    try { delta = keyMoveFor(doc(), edge().id, g.place.layer, g.selection, wanted); } catch { delta = 0; }
+    if (delta === g.delta) return;
+    g.delta = delta;
+    diamondOf(g)?.style.setProperty('--s', String(g.key + delta));
+  }
+  function dropKey(g) {
+    const diamond = diamondOf(g);
+    if (!g.delta) { diamond?.classList.remove('moving');diamond?.style.setProperty('--s', String(g.key));mark();return; }
+    const layer = g.place.layer, to = g.key + g.delta;
+    if (record(() => moveKeysBy(doc(), edge().id, layer, g.selection, g.delta)) !== undefined) selectCell(layer, to);
+    else { diamond?.classList.remove('moving');diamond?.style.setProperty('--s', String(g.key)); }
+    mark();
   }
   // The end of a press on a row's header (6.2): a tap or a click makes the
   // layer active, and one on the active layer's name opens its layer menu,

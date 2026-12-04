@@ -27,7 +27,7 @@ import {poolOrder} from './anim-format.js';
 import {edgeById, celsOf, blankFrame, tweenSpan, tweenEdge, graphOfEdge, graphIdOf, layerById, layerLabel, contentOf} from './anim-model.js';
 import {drawingUses, makeUnique} from './anim-cels.js';
 import {compositeOf} from './anim-composite.js';
-import {worldMatrix, transformLayer, movePivot as moveLayerPivot, opaqueCentre, liftToLayer} from './anim-motion.js';
+import {worldMatrix, transformLayer, movePivot as moveLayerPivot, opaqueCentre, liftToLayer, keyedValue, toggleKeys, TRANSFORM_PROPERTIES} from './anim-motion.js';
 import {layerValue} from './anim-layers.js';
 import {icon} from './icons.js';
 
@@ -112,11 +112,25 @@ export const TOOLS = [
   {id: 'lasso', group: 'frame', label: 'Lasso', key: 'Q', icon: 'lasso', kind: 'lasso', options: ['lasso', ...SELECTION_OPTIONS]},
   {id: 'wand', group: 'frame', label: 'Magic wand', key: 'W', icon: 'magic-wand', kind: 'wand', options: ['tolerance', 'contiguous', ...SELECTION_OPTIONS]},
   {id: 'move-layer', group: 'frame', label: 'Move layer', key: 'V', icon: 'cursor', kind: 'layer', options: ['layer'],
-    hint: 'Drag to move the active layer at this step; the corners scale, the round handle turns, the crosshair moves the pivot (double-tap it to centre it). Each drag keys this step, one undo step.'},
+    hint: 'Drag to move the layer at this step; corners scale, the round handle turns, the crosshair is the pivot. The fields key a value here; ◆ keys or unkeys it.'},
   {id: 'transform', group: 'frame', label: 'Transform selection', key: 'T', icon: 'bounding-box', kind: 'transform', options: ['transform']},
   {id: 'shift', group: 'frame', label: 'Shift the frame', icon: 'arrows-move', kind: 'shift', options: []},
   {id: 'tween', group: 'frame', label: 'Tween', icon: 'tween', kind: 'action', options: ['tween']},
 ];
+// The Move layer tool's number fields (6.5): the active layer's keyed
+// values at the step, scales and opacity in percent. Scale sets both axes
+// (keeping their ratio) unless Free scale is on, which shows Scale X and Y.
+const LAYER_FIELDS = {
+  x: {name: 'X', symbol: 'X', unit: 'pixels', properties: ['x']},
+  y: {name: 'Y', symbol: 'Y', unit: 'pixels', properties: ['y']},
+  rotation: {name: 'Angle', symbol: '∠', unit: 'degrees, clockwise', properties: ['rotation']},
+  scale: {name: 'Scale', symbol: '⤢', unit: 'percent', percent: true, properties: ['scale_x', 'scale_y']},
+  scale_x: {name: 'Scale X', symbol: '↔', unit: 'percent', percent: true, properties: ['scale_x']},
+  scale_y: {name: 'Scale Y', symbol: '↕', unit: 'percent', percent: true, properties: ['scale_y']},
+  opacity: {name: 'Opacity', symbol: '◐', unit: 'percent', percent: true, range: [0, 100], properties: ['opacity']},
+};
+const layerFields = free => ['x', 'y', 'rotation', ...(free ? ['scale_x', 'scale_y'] : ['scale']), 'opacity'];
+
 // Tools that act where a tap lands. A finger waits for its release, so a
 // second finger can still pan.
 const TAP_KINDS = new Set(['fill', 'wand', 'replace']);
@@ -365,7 +379,11 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   // A paste goes into the frame, or starts the drawing of an empty cel.
   const canPaste = () => Boolean(clipboard) && (editable() || (paintable() && drawingOnShow() === null));
   const surfaceOf = id => { const d = doc(), data = d?.pixels.get(id);return data ? surface(d.format, d.width, d.height, data) : null; };
-  function message(value = '') { statusLine.textContent = value; }
+  // A status line belongs to the place it was given in: another graph,
+  // edge or layer clears it (renderChrome).
+  let messageContext = '';
+  const contextKey = () => [session.graph, session.frame?.edge, session.frame?.layer].join('|');
+  function message(value = '') { statusLine.textContent = value;messageContext = contextKey(); }
 
   // Layers on the stage (6.3) -------------------------------------------------------
 
@@ -498,6 +516,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     }
     if (preview) return surfaceOf(frameId());
     if (gesture?.type === 'layer') { const moved = layerPreview(gesture);if (moved) return moved; }
+    if (fieldPreview?.version === docVersion) return fieldPreview.surface;
     const floating = f ? surface(d.format, d.width, d.height, floatView(f).data) : null;
     if (stageMode().kind === 'untransformed' && !movingLayer()) {
       const id = session.pending?.id ?? drawingOnShow();
@@ -1015,6 +1034,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   let renderedOptions = '', renderedTool = null;
   function renderChrome() {
     const d = doc(), canEdit = editable(), shown = Boolean(preview) || Boolean(session.frame);
+    if (statusLine.textContent && contextKey() !== messageContext) statusLine.textContent = '';
     // The preview hides the tools and the colour panel; the stage takes their room.
     parent.classList.toggle('previewing', Boolean(preview));
     display.classList.toggle('drawing', ['stroke', 'drag', 'move', 'shift'].includes(gesture?.type));
@@ -1053,7 +1073,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     const options = (preview || !d ? [] : type?.density ? [...t.options, 'density'] : t.options).filter(shown);
     const f = options.includes('transform') ? currentFloat() : null;
     const key = [t.id, options.join(), Boolean(selection), Boolean(clipboard), editable(), canPaste(), d?.format, scope.kind, Boolean(preview), session.frame?.count,
-      settings.lasso, polygon ? polygon.points.length >= 3 : 'none', Boolean(f)].join(':');
+      settings.lasso, polygon ? polygon.points.length >= 3 : 'none', Boolean(f), options.includes('layer') && settings.freeScale].join(':');
     const host = $('[data-options]');
     if (key !== renderedOptions) {
       renderedOptions = key;
@@ -1115,6 +1135,11 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
         parts.push(`<span class="anim-option anim-choices" role="group" aria-label="Transform options"><button data-float-option="snapAngle" title="Turn in steps of 15°">Snap 15°</button><button data-float-option="freeScale" title="Free scale: the corners scale width and height separately">Free scale</button></span>`);
       }
       if (options.includes('layer')) {
+        // Each field has − and + (added by the view) and a key toggle.
+        parts.push(`<span class="anim-option anim-layer-fields" role="group" aria-label="The active layer at this step">${layerFields(settings.freeScale).map(id => {
+          const field = LAYER_FIELDS[id], range = field.range ? `min="${field.range[0]}" max="${field.range[1]}"` : '';
+          return `<span class="anim-layer-field"><label title="${field.name} in ${field.unit}; a value typed or stepped is keyed at this step"><span class="anim-option-name" data-symbol="${field.symbol}">${field.name}</span><input type="number" data-layer-value="${id}" step="1" ${range} inputmode="decimal" aria-label="${field.name} in ${field.unit}"></label><button type="button" class="anim-key-toggle" data-layer-key="${id}" aria-pressed="false" aria-label="Key ${field.name} at this step" title="Key ${field.name} at this step, or remove its key here; the value stays"></button></span>`;
+        }).join('')}</span>`);
         parts.push(`<span class="anim-option anim-choices" role="group" aria-label="Move layer options"><button data-float-option="snapAngle" title="Turn in steps of 15°">Snap 15°</button><button data-float-option="freeScale" title="Free scale: the corners scale width and height separately">Free scale</button></span>`);
       }
       if (options.includes('tween')) {
@@ -1144,6 +1169,15 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     pressed('[data-lock-alpha]', () => settings.lockAlpha);
     pressed('[data-selection-mode]', data => data.selectionMode === selectionMode);
     pressed('[data-float-option]', data => settings[data.floatOption]);
+    // The layer fields follow the step and the layer, except one being typed in or stepped.
+    if (host.querySelector('[data-layer-value]')) {
+      const state = layerFieldState(), focused = document.activeElement;
+      for (const input of host.querySelectorAll('[data-layer-value]')) {
+        input.disabled = !state;
+        if (input !== focused && input.dataset.layerValue !== editingField) input.value = state ? String(state.shown[input.dataset.layerValue]) : '';
+      }
+      for (const button of host.querySelectorAll('[data-layer-key]')) { button.disabled = !state;button.setAttribute('aria-pressed', String(Boolean(state?.keyed[button.dataset.layerKey]))); }
+    }
     for (const button of host.querySelectorAll('[data-float="apply"], [data-float="cancel"]')) button.disabled = !(f && floatPending());
     const active = document.activeElement;
     // The fields follow the handles, except the one being typed in.
@@ -1563,23 +1597,96 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     const label = g.drag.handle === 'move' ? 'Move layer' : g.drag.handle === 'rotate' ? 'Turn layer' : 'Scale layer';
     return transformLayer(d, s.edge, s.layer, s.step, {by}, {parameters: s.parameters, snap: settings.snapAngle, label});
   }
-  // The stage during a drag: the composite of a copy of the document with
-  // the edit made, which shares the drawings. Null when nothing moved.
+  // The composite of a copy of the document with `edit` made, which shares
+  // the drawings.
+  function editedComposite(edit) {
+    const {pixels, ...meta} = doc(), scratch = structuredClone(meta);
+    scratch.pixels = pixels;
+    edit.change(scratch);
+    return session.composite({stage: true, doc: scratch});
+  }
+  // The stage during a drag: the edit's composite. Null when nothing moved.
   function layerPreview(g) {
     const key = JSON.stringify(g.now);
     if (g.preview?.key === key) return g.preview.surface;
     let shown = null;
     try {
       const edit = g.drag.handle === 'pivot' ? null : layerEdit(g);
-      if (edit) {
-        const {pixels, ...meta} = doc(), scratch = structuredClone(meta);
-        scratch.pixels = pixels;
-        edit.change(scratch);
-        shown = session.composite({stage: true, doc: scratch});
-      }
+      if (edit) shown = editedComposite(edit);
     } catch { shown = null; }
     g.preview = {key, surface: shown};
     return shown;
+  }
+
+  // The Move layer fields (6.5) ------------------------------------------------------
+
+  // The field being typed in or stepped, which the bar leaves alone, and the
+  // stage while it is: the composite with its value keyed, for the
+  // document version it was made for.
+  let editingField = null, fieldPreview = null;
+  // What the fields show: the keyed values of the active layer at the step
+  // (without parameter shares), and which have a key there.
+  function layerFieldState() {
+    if (!ready()) return null;
+    const d = doc(), f = session.frame, graph = graphOfEdge(d, f.edge), layer = graph && layerById(graph, f.layer), edge = edgeById(d, f.edge);
+    if (!layer || !edge) return null;
+    const values = Object.fromEntries(TRANSFORM_PROPERTIES.map(property => [property, keyedValue(d, layer, property, edge, f.index)]));
+    const tracks = contentOf(edge, layer.id)?.tracks ?? {}, keyedHere = property => (tracks[property] ?? []).some(key => key.t === f.index);
+    const shown = {}, keyed = {};
+    for (const [id, field] of Object.entries(LAYER_FIELDS)) {
+      shown[id] = Math.round(values[field.properties[0]] * (field.percent ? 100 : 1) * 100) / 100;
+      keyed[id] = field.properties.every(keyedHere);
+    }
+    return {shown, keyed, values, layer, edge, step: f.index, graphId: graphIdOf(d, graph)};
+  }
+  // The edit a field's value makes: that value keyed at the step
+  // (transformLayer snaps it as a drag does), or null for no number.
+  function layerFieldEdit(input) {
+    const state = layerFieldState(), id = input.dataset.layerValue, field = LAYER_FIELDS[id], typed = Number(input.value);
+    if (!state || !field || input.value.trim() === '' || !Number.isFinite(typed)) return null;
+    const value = field.percent ? typed / 100 : typed, to = {};
+    if (id === 'scale') {
+      const {scale_x: sx, scale_y: sy} = state.values;
+      Object.assign(to, {scale_x: value, scale_y: sx ? sy * value / sx : value});
+    } else to[field.properties[0]] = value;
+    return transformLayer(doc(), state.edge.id, state.layer.id, state.step, {to},
+      {parameters: session.graphParameters?.(state.graphId) ?? {}, label: `Set ${field.name.toLowerCase()}`});
+  }
+  // A held − or + steps the field: the stage shows the value until the press ends.
+  function previewLayerField(input) {
+    // A press that panned away puts the value back: the field follows again.
+    if (input.value !== '' && Number(input.value) === layerFieldState()?.shown[input.dataset.layerValue]) { endLayerField();return; }
+    editingField = input.dataset.layerValue;
+    let shown = null;
+    try { const edit = layerFieldEdit(input);shown = edit ? editedComposite(edit) : null; } catch { shown = null; }
+    fieldPreview = shown && {version: docVersion, surface: shown};
+    requestDraw();
+  }
+  function endLayerField() { editingField = null;fieldPreview = null;renderOptions();requestDraw(); }
+  // A typed value or the end of a press on − or +: one undo step.
+  function commitLayerField(input) {
+    const state = layerFieldState();
+    editingField = null;fieldPreview = null;
+    try {
+      if (state && session.layerView(state.layer.id, state.graphId).locked) throw new Error('The layer is locked.');
+      const edit = layerFieldEdit(input);
+      if (edit) { session.edit(edit.change, edit);message(edit.status ?? ''); }
+    } catch (error) { message(error.message || String(error)); }
+    const now = layerFieldState();
+    input.value = now ? String(now.shown[input.dataset.layerValue]) : '';
+    renderOptions();requestDraw();
+  }
+  // A field's diamond: keys the value it shows at the step, or removes the key there (toggleKeys).
+  function toggleLayerKey(id) {
+    const state = layerFieldState(), field = LAYER_FIELDS[id];
+    if (!state || !field) return;
+    try {
+      if (session.layerView(state.layer.id, state.graphId).locked) throw new Error('The layer is locked.');
+      const edit = toggleKeys(doc(), state.edge.id, state.layer.id, state.step, field.properties);
+      session.edit(edit.change, edit);
+      message('');
+    } catch (error) { message(error.message || String(error)); }
+    renderOptions();requestDraw();
   }
   // The end of a Move layer drag, released at `time` (the release event's
   // timeStamp). A tap on the crosshair, twice within PIVOT_DOUBLE_TAP_MS,
@@ -2286,6 +2393,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     else if (button.dataset.float === 'cancel') cancelFloat();
     else if (button.dataset.float === 'turn') turnFloat();
     else if (button.dataset.float) flipFloat(button.dataset.float === 'flip-y' ? 'y' : 'x');
+    else if (button.dataset.layerKey) toggleLayerKey(button.dataset.layerKey);
     else if (button.dataset.floatOption) setToolOptions({[button.dataset.floatOption]: !settings[button.dataset.floatOption]});
     else if (button.matches('[data-undo]')) undoStep();
     else if (button.matches('[data-redo]')) redoStep();
@@ -2312,7 +2420,10 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     // An emptied field waits for a number.
     else if (input.matches('[data-float-angle]') && input.value !== '') setFloatTransform({rotation: Number(input.value)});
     else if (input.matches('[data-float-scale]') && input.value !== '') setFloatTransform({['scale_' + input.dataset.floatScale]: Number(input.value) / 100});
+    else if (input.matches('[data-layer-value]')) previewLayerField(input);
   });
+  // A layer field left without a change (typed back to its value) follows the step again.
+  $('[data-options]').addEventListener('focusout', event => { if (event.target.matches?.('[data-layer-value]') && editingField) endLayerField(); });
   // The slider's own arrow keys would move it a thousandth of the track;
   // they step the size by one pixel instead.
   $('[data-options]').addEventListener('keydown', event => {
@@ -2331,6 +2442,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     else if (input.matches('[data-tween-mode]')) { tweenMode = TWEEN_MODES.includes(input.value) ? input.value : 'dissolve'; }
     // A value typed out of range shows as the one kept.
     else if (input.matches('[data-tolerance-number]')) input.value = String(settings.tolerance[toolId] ?? 0);
+    else if (input.matches('[data-layer-value]')) commitLayerField(input);
   });
 
   function transform(kind) {

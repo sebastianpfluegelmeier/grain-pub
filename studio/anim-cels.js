@@ -786,6 +786,21 @@ function layerIdFor(graph) {
   return id;
 }
 
+// Once a graph has more than one layer, every layer gets a name: an unnamed
+// one takes the label its place gives it now ("Layer 1"), so a layer added
+// or moved later never makes two rows read the same.
+export function nameLayers(graph) {
+  if (graph.layers.length < 2) return;
+  const labels = graph.layers.map(layer => layerLabel(graph, layer)), taken = new Set(graph.layers.filter(layer => layer.name).map(layer => layer.name));
+  graph.layers.forEach((layer, index) => {
+    if (layer.name) return;
+    let name = labels[index];
+    for (let n = 2; taken.has(name); n++) name = `${labels[index]} ${n}`;
+    layer.name = name;
+    taken.add(name);
+  });
+}
+
 // Checks the document with `layer` put in at `index` of the graph's layers
 // against the limits of 3.10 (checkLimits): the layer count, the work a
 // frame takes (R5 with the canvas, R6) and the layer's rest values.
@@ -833,6 +848,7 @@ export function addLayer(doc, {graph: graphId = 0, at, name = '', kind = 'drawin
     return {edges: [], apply: () => {
       graph.layers.splice(index, 0, layer);
       graph.nextLayerId = id + 1;
+      nameLayers(graph);
       return {layer: id, index};
     }};
   });
@@ -925,6 +941,8 @@ export function moveLayer(doc, graphId, layerId, index) {
     if (index >= graph.layers.length) fail('This layer is on top already');
     if (index === from) fail('The layer is there already');
     return {edges: [], apply: () => {
+      // Named first, so each row keeps the label it shows now.
+      nameLayers(graph);
       graph.layers.splice(from, 1);
       graph.layers.splice(index, 0, layer);
       return {layer: layerId, index};
@@ -987,6 +1005,7 @@ export function duplicateLayer(doc, graphId, layerId, {drawings = 'share'} = {})
       for (const [from, to] of copies) d.pixels.set(to, copyOf(d, from));
       graph.layers.splice(index, 0, copy);
       graph.nextLayerId = id + 1;
+      nameLayers(graph);
       for (const edgeId of edges) {
         const edge = edgeById(d, edgeId), entry = contentOf(edge, layerId), clone = {...structuredClone(entry), layer: id};
         if (copies.size && Array.isArray(clone.cels)) clone.cels = clone.cels.map(cel => cel === null ? null : copies.get(cel));
@@ -1017,16 +1036,20 @@ export function deleteLayer(doc, graphId, layerId) {
     if (copies.length) fail(`${label} is copied by ${labels(graph, copies)}; delete ${copies.length > 1 ? 'those layers' : 'that layer'} first`);
     const edges = edgesWith(graph, layerId), gone = orphanedGraphs(d, layer);
     const drawings = gone.size ? [...drawingUses(d)].filter(([, uses]) => uses.every(use => gone.has(use.graph))).map(([id]) => id) : [];
+    // The one layer left keeps the label it had by its place, unnamed, so
+    // a file brought back to one layer can be format 1 again.
+    const left = graph.layers.filter(other => other !== layer), unname = left.length === 1 && left[0].name === 'Layer 1';
     if (graph === d) {
       // Deleting the second layer can bring the file back to format 1, which
       // holds at most 1 MiB of metadata.
-      const next = {...d, layers: d.layers.filter(other => other !== layer), edges: d.edges.map(edge => ({...edge, content: edge.content.filter(entry => entry.layer !== layerId)})),
+      const next = {...d, layers: left.map(other => unname ? {...other, name: ''} : other), edges: d.edges.map(edge => ({...edge, content: edge.content.filter(entry => entry.layer !== layerId)})),
         graphs: (d.graphs ?? []).filter(other => !gone.has(other.id))};
       const fault = metadataFault(next);
       if (fault) fail(fault);
     }
     return {edges: gone.size ? null : edges, frames: drawings, apply: () => {
       graph.layers.splice(graph.layers.indexOf(layer), 1);
+      if (unname) graph.layers[0].name = '';
       for (const edgeId of edges) {
         const edge = edgeById(d, edgeId);
         edge.content.splice(edge.content.findIndex(entry => entry.layer === layerId), 1);

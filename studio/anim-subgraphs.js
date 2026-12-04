@@ -7,16 +7,18 @@
 // and puts a clip layer that plays it in its place, so every step looks the
 // same. A clip layer plays one edge of its subgraph on each edge of its own
 // graph, looped from the first step (setClipEdge); its generator lets it
-// follow when that edge gets longer or shorter (anim-cels.js).
+// follow when that edge gets longer or shorter (anim-cels.js), and the clip
+// settings change how it plays (setClipTiming). The subgraph list renames,
+// duplicates, deletes and makes subgraphs.
 //
 // The edits return {label, edges, frames, change} like those of
 // anim-cels.js, and are checked against the limits of 3.10 once applied
 // (documentEdit), so a recorded document always encodes.
 
-import {MAX_FRAMES, poolOrder, validNodeName} from './anim-format.js';
+import {MAX_FRAMES, MAX_PIXEL_BYTES, poolOrder, validNodeName, drawingLayer} from './anim-format.js';
 import {graphById, allGraphs, edgeById, layerById, layerLabel, contentOf, nodeById, nodeLabel, isLoop, isVectorDocument, newFrameId,
-  MAX_EDGE_ID} from './anim-model.js';
-import {documentEdit} from './anim-cels.js';
+  blankFrame, poolSize, framePixels, MAX_EDGE_ID} from './anim-model.js';
+import {documentEdit, drawingUses, nameLayers, CLIP_MODES, generatedCel} from './anim-cels.js';
 
 const fail = message => { throw new Error(message); };
 const MAX_GRAPH_ID = 65535;
@@ -99,6 +101,8 @@ function needGraph(doc, id) {
   return graphById(doc, id) ?? fail(`Graph ${id} does not exist`);
 }
 
+// The kinds of layer Make subgraph takes: a clip stays a clip inside.
+const MAKES_SUBGRAPH = ['drawing', 'clip'];
 const clipLayer = (id, name, graph) => ({id, name, kind: 'clip', guide: false, pivot: null, parent: null, values: {}, assignments: [], graph});
 const clipContent = (layer, edge, played) => ({layer, hidden: false, tracks: {}, cels: loopCels(edge.steps, played.steps), edge: played.id,
   generator: loopGenerator(edge.steps)});
@@ -178,14 +182,15 @@ export function insertAnimation(doc, other, {graph: graphId = 0, at, name = 'cli
       d.nextEdgeId = edges;
       graph.layers.splice(index, 0, clipLayer(id, main, child.id));
       graph.nextLayerId = id + 1;
+      nameLayers(graph);
       for (const edge of graph.edges) edge.content.push(clipContent(id, edge, played));
       return {layer: id, index, graph: child.id};
     }};
   });
 }
 
-// Make subgraph (6.6) for one drawing layer, or several next to each other
-// (`layerId` a list): a new subgraph gets the layers, the states their
+// Make subgraph (6.6) for one drawing or clip layer, or several next to each
+// other (`layerId` a list): a new subgraph gets the layers, the states their
 // content's edges join and, for each edge of the graph where one of them
 // shows something, an edge with the same ends, flags, steps and that content
 // (cels, keys and hidden). A clip layer takes the layers' place and their
@@ -203,7 +208,10 @@ export function makeSubgraph(doc, graphId, layerId) {
     const inside = new Set(chosen.map(layer => layer.id)), many = chosen.length > 1;
     const label = many ? `${chosen.length} layers` : layerLabel(graph, chosen[0]), names = list => list.map(other => layerLabel(graph, other)).join(', ');
     if (!chosen.length) fail('Select a layer first');
-    if (chosen.some(layer => layer.kind !== 'drawing' || layer.guide)) fail(many ? 'Make subgraph works on drawing layers that are not guides' : 'Make subgraph works on a drawing layer that is not a guide');
+    if (chosen.some(layer => layer.kind === 'live')) fail('Live subgraphs cannot go into a clip.');
+    if (chosen.some(layer => !MAKES_SUBGRAPH.includes(layer.kind) || layer.guide)) {
+      fail(many ? 'Make subgraph works on drawing and clip layers that are not guides' : 'Make subgraph works on a drawing or clip layer that is not a guide');
+    }
     const index = graph.layers.indexOf(chosen[0]);
     if (chosen.some((layer, at) => graph.layers.indexOf(layer) !== index + at)) fail('Make subgraph works on layers next to each other; move them together first');
     const children = graph.layers.filter(other => !inside.has(other.id) && inside.has(other.parent));
@@ -227,13 +235,14 @@ export function makeSubgraph(doc, graphId, layerId) {
         cancelable: edge.cancelable, steps: edge.steps, content: chosen.filter(layer => contentOf(edge, layer.id)).map(layer => structuredClone(contentOf(edge, layer.id)))})),
       nextNodeId: Math.max(0, ...[...nodes].map(node => node + 1)), nextLayerId: Math.max(...chosen.map(layer => layer.id)) + 1, origin: null,
     };
-    const clip = {...clipLayer(nextLayerId(graph), top.name, id), parent: outer[0]};
+    const clip = {...clipLayer(nextLayerId(graph), top.name || name, id), parent: outer[0]};
     return {edges: null, apply: () => {
       d.graphs = [...(d.graphs ?? []), sub];
       d.nextGraphId = id + 1;
       d.nextEdgeId += shown.length;
       graph.layers.splice(index, chosen.length, clip);
       graph.nextLayerId = clip.id + 1;
+      nameLayers(graph);
       for (const edge of shown) {
         const at = edge.content.findIndex(entry => inside.has(entry.layer));
         edge.content = edge.content.filter(entry => !inside.has(entry.layer));
@@ -281,3 +290,177 @@ export function clipTarget(doc, graphId, layerId, edgeId, step) {
   return {graph: child.id, edge: played?.id ?? null, step: played && Number.isInteger(cel) && cel < played.steps ? cel : 0};
 }
 
+
+// Clip settings ---------------------------------------------------------------
+
+// The clip settings (6.6): Mode, Rate from 0.25 to 4 and the child step it
+// starts at.
+export const CLIP_MODE_NAMES = Object.freeze({loop: 'Loop', once: 'Once then empty', hold: 'Once then hold', 'ping-pong': 'Ping-pong'});
+export const CLIP_RATE = Object.freeze({min: 0.25, max: 4, step: 0.25});
+
+// The entry of clip layer `layerId` on edge `edgeId` with its graph, layer,
+// subgraph and the edge of it that it plays, or a refusal.
+function clipEntry(d, edgeId, layerId) {
+  const edge = edgeById(d, edgeId) ?? fail(`Edge ${edgeId} does not exist`), graph = allGraphs(d).find(other => other.edges.includes(edge));
+  const layer = layerById(graph, layerId);
+  if (layer?.kind !== 'clip') fail('Only a clip layer plays a subgraph');
+  const child = graphById(d, layer.graph) ?? fail(`The subgraph of ${layerLabel(graph, layer)} is gone`);
+  const entry = contentOf(edge, layer.id), played = entry && child.edges.find(other => other.id === entry.edge);
+  if (!played || (!CLIP_MODES.includes(entry.generator?.mode) && !entry.cels.some(cel => cel !== null))) {
+    fail(`${layerLabel(graph, layer)} plays nothing on this edge; choose what it plays first`);
+  }
+  return {edge, graph, layer, child, entry, played};
+}
+
+// How clip layer `layerId` plays on edge `edgeId`: {start, mode, rate, from,
+// to} of its generator, or a loop from the first step over the whole edge
+// for a clip another tool wrote; null where it plays nothing.
+export function clipTiming(doc, edgeId, layerId) {
+  try {
+    const {edge, entry} = clipEntry(doc, edgeId, layerId);
+    return CLIP_MODES.includes(entry.generator?.mode) ? {...entry.generator} : loopGenerator(edge.steps);
+  } catch { return null; }
+}
+
+// What the clip row says about a timing other than a loop from the first
+// step at its own speed, as "once · ×2 · from 3", or ''.
+export function clipTimingLabel(timing) {
+  if (!timing) return '';
+  const parts = [];
+  if (timing.mode !== 'loop') parts.push({once: 'once', hold: 'once, hold', 'ping-pong': 'ping-pong'}[timing.mode] ?? timing.mode);
+  if (timing.rate !== 1) parts.push(`×${timing.rate}`);
+  if (timing.start !== 0) parts.push(`from ${timing.start + 1}`);
+  return parts.join(' · ');
+}
+
+// Clip settings… (6.6, Retime clip): how clip layer `layerId` plays on edge
+// `edgeId`. `mode` is loop, once (then empty), hold (once, then the last
+// step) or ping-pong, `rate` the child steps per step (0.25 to 4) and
+// `start` the child step it starts at; each one left out stays. Its cels
+// over the steps its generator covers are made again (generatedCel), and the
+// generator is kept, so the clip still follows when its edge changes. One
+// undo step, scoped to the edge.
+export function setClipTiming(doc, edgeId, layerId, {mode, rate, start} = {}) {
+  return documentEdit(doc, 'Clip settings', d => {
+    const {edge, entry, child, played} = clipEntry(d, edgeId, layerId);
+    const old = CLIP_MODES.includes(entry.generator?.mode) ? entry.generator : loopGenerator(edge.steps);
+    const next = {start: start ?? old.start, mode: mode ?? old.mode, rate: rate ?? old.rate, from: Math.max(0, Math.min(old.from, edge.steps - 1)),
+      to: Math.max(0, Math.min(old.to, edge.steps - 1))};
+    if (!CLIP_MODES.includes(next.mode)) fail('A clip plays as a loop, once then empty, once then hold, or ping-pong');
+    if (!Number.isFinite(next.rate) || next.rate < CLIP_RATE.min || next.rate > CLIP_RATE.max) fail(`A clip plays at ${CLIP_RATE.min} to ${CLIP_RATE.max} times its speed`);
+    if (!Number.isInteger(next.start) || next.start < 0 || next.start >= played.steps) {
+      fail(`A clip starts at step 1 to ${played.steps} of ${child.name} › ${clipEdgeLabel(child, played)}`);
+    }
+    const cels = entry.cels.map((cel, s) => s >= next.from && s <= next.to ? generatedCel(next, s, played.steps) : cel);
+    return {edges: [edge.id], apply: () => {
+      const target = contentOf(edge, layerId);
+      Object.assign(target, {cels, generator: next});
+      return {timing: {...next}};
+    }};
+  });
+}
+
+// The subgraph list (6.6, the switcher) ---------------------------------------
+
+// The layers that show subgraph `id`, as clips or live layers, as "main:
+// layer walk".
+export function graphUses(doc, id) {
+  const uses = [];
+  for (const graph of allGraphs(doc)) {
+    for (const layer of graph.layers ?? []) {
+      if ((layer.kind === 'clip' || layer.kind === 'live') && layer.graph === id) uses.push(`${graph === doc ? 'main' : graph.name}: layer ${layerLabel(graph, layer)}`);
+    }
+  }
+  return uses;
+}
+
+function needSubgraph(doc, id) {
+  if (isVectorDocument(doc)) fail('A vector animation has no subgraphs');
+  const graph = id === 0 ? null : graphById(doc, id);
+  return graph ?? fail(id === 0 ? 'The main graph is not a subgraph' : `Subgraph ${id} does not exist`);
+}
+
+// A subgraph name the user gave: trimmed, following the node-name rule and
+// unused by every other graph.
+function chosenName(doc, name, self = null) {
+  const value = String(name ?? '').trim();
+  if (!value || !validNodeName(value)) fail('A subgraph name uses up to 64 letters, digits, spaces, _ or -');
+  if ((doc.graphs ?? []).some(graph => graph !== self && graph.name === value)) fail(`Another subgraph is called ${value} already`);
+  return value;
+}
+
+// A free name for a new subgraph: "Subgraph", else "Subgraph 2" and so on.
+export const newSubgraphName = doc => graphName(doc, 'Subgraph');
+
+// Renames subgraph `id`. Clip rows and the breadcrumb name it by its graph.
+export function renameSubgraph(doc, id, name) {
+  return documentEdit(doc, 'Rename subgraph', d => {
+    const graph = needSubgraph(d, id), value = chosenName(d, name, graph);
+    if (value === graph.name) return {edges: [], apply: () => ({graph: id})};
+    return {edges: null, apply: () => { graph.name = value;return {graph: id}; }};
+  });
+}
+
+// Duplicate: a copy of subgraph `id` named "<name> copy", with a new id and
+// new file-wide edge ids, sharing its drawings. Nothing plays it yet.
+export function duplicateSubgraph(doc, id) {
+  return documentEdit(doc, 'Duplicate subgraph', d => {
+    const graph = needSubgraph(d, id), copyId = nextGraphId(d);
+    if (copyId > MAX_GRAPH_ID) fail('This animation has used all subgraph ids; duplicate the file to start numbering again');
+    if (d.nextEdgeId + graph.edges.length - 1 > MAX_EDGE_ID) fail('This animation has used all edge ids; duplicate the file to start numbering again');
+    const copy = {...structuredClone(graph), id: copyId, name: graphName(d, `${graph.name} copy`), origin: null};
+    copy.edges.forEach((edge, index) => { edge.id = d.nextEdgeId + index; });
+    return {edges: null, apply: () => {
+      d.graphs = [...d.graphs, copy];
+      d.nextGraphId = copyId + 1;
+      d.nextEdgeId += copy.edges.length;
+      return {graph: copyId};
+    }};
+  });
+}
+
+// Deletes subgraph `id` with the drawings only it shows. Refused while a
+// clip or live layer shows it, naming them. Subgraphs only it showed stay,
+// unused.
+export function deleteSubgraph(doc, id) {
+  return documentEdit(doc, 'Delete subgraph', d => {
+    const graph = needSubgraph(d, id), uses = graphUses(d, id);
+    if (uses.length) fail(`${graph.name} is played by ${uses.join(', ')}; delete ${uses.length > 1 ? 'those layers' : 'that layer'} or let ${uses.length > 1 ? 'them' : 'it'} play something else first`);
+    const drawings = [...drawingUses(d)].filter(([, list]) => list.every(use => use.graph === id)).map(([drawing]) => drawing);
+    return {edges: null, frames: drawings, apply: () => {
+      d.graphs = d.graphs.filter(other => other !== graph);
+      for (const drawing of drawings) d.pixels.delete(drawing);
+      return {graph: id};
+    }};
+  });
+}
+
+// New subgraph (6.6): one drawing layer, a state "start" and a 1-step loop
+// with a blank drawing, named `name`, and a clip layer of graph `graphId`
+// that plays that loop on each of its edges, put in at `at` (default: on
+// top). Returns {layer, index, graph}.
+export function newSubgraph(doc, graphId = 0, {name, at} = {}) {
+  return documentEdit(doc, 'New subgraph', d => {
+    const graph = needGraph(d, graphId), value = name === undefined ? graphName(d, 'Subgraph') : chosenName(d, name);
+    const id = nextGraphId(d), index = at ?? graph.layers.length;
+    if (id > MAX_GRAPH_ID) fail('This animation has used all subgraph ids; duplicate the file to start numbering again');
+    if (d.nextEdgeId > MAX_EDGE_ID) fail('This animation has used all edge ids; duplicate the file to start numbering again');
+    if (!Number.isInteger(index) || index < 0 || index > graph.layers.length) fail(`A layer goes in at 0 to ${graph.layers.length}`);
+    if (poolSize(d) + 1 > MAX_FRAMES) fail(`An animation can hold at most ${MAX_FRAMES} drawings`);
+    if ((poolSize(d) + 1) * framePixels(d) > MAX_PIXEL_BYTES) fail('The drawings of this animation would exceed 32 MiB');
+    const frame = newFrameId(d), layer = nextLayerId(graph);
+    const loop = {id: d.nextEdgeId, name: '', from: 0, to: 0, bidirectional: false, cancelable: false, steps: 1, content: [{layer: 0, hidden: false, tracks: {}, cels: [frame]}]};
+    const sub = {id, name: value, parameters: [], layers: [drawingLayer(0, '')], nodes: [{id: 0, name: 'start', x: 0, y: 0}], edges: [loop], nextNodeId: 1, nextLayerId: 1, origin: null};
+    return {edges: null, frames: [frame], apply: () => {
+      d.pixels.set(frame, blankFrame(d));
+      d.graphs = [...(d.graphs ?? []), sub];
+      d.nextGraphId = id + 1;
+      d.nextEdgeId += 1;
+      graph.layers.splice(index, 0, clipLayer(layer, value, id));
+      graph.nextLayerId = layer + 1;
+      nameLayers(graph);
+      for (const edge of graph.edges) edge.content.push(clipContent(layer, edge, loop));
+      return {layer, index, graph: id};
+    }};
+  });
+}

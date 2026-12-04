@@ -264,6 +264,10 @@ main.full-height-layout > #animation-view { grid-row: 1 / -1; grid-column: 1 / -
 .anim-option button[aria-pressed="true"] { color: var(--text); border-bottom-color: var(--accent); }
 .anim-actions { gap: 16px; }
 .anim-option-hint { color: var(--muted); font-size: 11px; }
+/* A hint is the last thing in a row that scrolls sideways on a touch screen:
+   it wraps into a block of up to three lines, so it reads whole once the
+   row is scrolled to its end. */
+.anim-options > .anim-option-hint { flex-shrink: 0; max-width: 340px; white-space: normal; line-height: 1.25; }
 .anim-stage { flex: 1; min-height: 0; position: relative; overflow: hidden; }
 .anim-display { position: absolute; inset: 0; display: block; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
 .anim-display[hidden] { display: none; }
@@ -366,6 +370,15 @@ main.full-height-layout > #animation-view { grid-row: 1 / -1; grid-column: 1 / -
 .anim-key-toggle[data-state="key"]::before { border-color: var(--accent); background: var(--accent); }
 .anim-key-toggle:hover:not(:disabled)::before { border-color: var(--text); opacity: 1; }
 .anim-key-toggle:disabled { cursor: default; }
+/* The Move layer fields (6.5): a number with − and +, then its key diamond,
+   filled where the value is keyed at this step. */
+.anim-layer-fields { display: flex; align-items: center; gap: 0 12px; }
+.anim-layer-field { display: inline-flex; align-items: center; gap: 2px; }
+.anim-layer-field label { display: inline-flex; flex-direction: row; align-items: center; gap: 4px; }
+.anim-option .anim-layer-field input[type=number] { width: 52px; }
+.anim-option .anim-key-toggle { width: 24px; height: 28px; min-width: 0; padding: 0; border: 0; }
+.anim-option .anim-key-toggle::before { left: calc(50% - 5px); top: calc(50% - 5px); width: 8px; height: 8px; }
+.anim-key-toggle[aria-pressed="true"]::before { border-color: var(--accent); background: var(--accent); }
 .anim-vector-colour { margin-top: 4px; display: flex; flex-direction: column; gap: 12px; }
 /* Studio has no global [hidden] rule; these blocks set their own display. */
 .anim-vector-section [hidden] { display: none; }
@@ -476,6 +489,13 @@ label.anim-property { flex-direction: row; color: var(--text); }
 /* The key menu: which keys it edits, then its items in a column. */
 .anim-popover[data-kind="key"]:not([hidden]) { gap: 0; padding: 4px 0; }
 .anim-popover-note { margin: 0; padding: 4px 12px; color: var(--muted); font-size: 12px; }
+.anim-clip-field { display: inline-flex; flex-direction: row; align-items: center; gap: 6px; font-size: 12px; }
+.anim-clip-field input[type=number] { width: 52px; padding: 4px 2px; font-size: 12px; }
+/* A refused menu item's reason (anim-timeline.js explainRefusal): a touch
+   screen shows no titles, so a tap on the item, which then lands on the
+   menu, writes the reason out under it, across the menu's columns. */
+@media (pointer: coarse) { .anim-popover button:disabled[data-reason] { pointer-events: none; } }
+.anim-menu-why { grid-column: 1 / -1; max-width: 360px; color: var(--text); white-space: normal; border-left: 2px solid var(--accent); }
 .anim-onion-opacity input { width: 96px; }
 .anim-onion-opacity output { min-width: 4ch; font: 11px var(--mono); }
 /* Use drawing…: 48 px thumbnails, the active layer's numbered first. */
@@ -541,6 +561,16 @@ label.anim-property { flex-direction: row; color: var(--text); }
 .anim-sheet-key { position: absolute; z-index: 2; bottom: 0; height: 50%; width: min(calc(var(--cell) - 6px), calc(var(--key) + 10px));
   left: calc((var(--s) + 0.5) * var(--cell) - min(calc(var(--cell) - 6px), calc(var(--key) + 10px)) / 2); display: flex; align-items: center; justify-content: center; cursor: pointer; }
 .anim-sheet-key::before { content: ""; width: calc(var(--key) * 0.7 + 3px); height: calc(var(--key) * 0.7 + 3px); transform: rotate(45deg); background: var(--accent); border: 1px solid var(--bg); }
+/* A diamond being dragged to another step (6.2). */
+.anim-sheet-key.moving { z-index: 3; cursor: ew-resize; }
+.anim-sheet-key.moving::before { outline: 2px solid var(--text); outline-offset: 1px; }
+/* On a touch screen a key's hit area takes its whole cel, up to 44 px wide,
+   and the lower 70 % of the row, with the diamond drawn where it was; the
+   top of the cel still selects it, and a long press opens the cel menu. */
+@media (pointer: coarse) {
+  .anim-sheet-key { box-sizing: border-box; height: 70%; padding-top: calc(var(--row) * 0.2); width: min(var(--cell), 44px);
+    left: calc((var(--s) + 0.5) * var(--cell) - min(var(--cell), 44px) / 2); }
+}
 .anim-run-thumb { display: block; flex: none; height: 100%; max-width: calc(100% - 3ch); }
 .anim-run-thumb canvas { display: block; width: 100%; height: 100%; image-rendering: pixelated; object-fit: contain; }
 .anim-sheet-playhead, .anim-sheet-selection, .anim-sheet-preview, .anim-sheet-drop { position: absolute; pointer-events: none; }
@@ -686,6 +716,11 @@ label.anim-property { flex-direction: row; color: var(--text); }
   .anim-option { gap: 6px; }
   .anim-option output { min-width: 0; }
   .anim-option input:is([data-float-angle], [data-float-scale]) { width: 64px; }
+  /* Finger-sized − and + and key diamonds on the Move layer fields. */
+  .anim-layer-fields { gap: 0 8px; }
+  .anim-layer-field .anim-stepper button { width: 44px; height: 44px; padding: 13px; }
+  .anim-option .anim-key-toggle { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+  .anim-option .anim-layer-field input[type=number] { width: 56px; }
   /* A symbol stands for the name of an option; the name stays for screen readers and as the tooltip. */
   .anim-option-name { font-size: 0; }
   .anim-option-name::before { content: attr(data-symbol); font-size: 17px; color: var(--muted); }
@@ -849,3 +884,27 @@ label.anim-property { flex-direction: row; color: var(--text); }
 .anim-breadcrumb button { padding: 0; border: 0; border-bottom: 1px solid var(--accent); color: var(--text); background: transparent; font-size: 12px; }
 .anim-breadcrumb [aria-current] { font-weight: 600; }
 @media (pointer: coarse) { .anim-breadcrumb button { min-height: 44px; font-size: 14px; } .anim-breadcrumb { font-size: 14px; } }
+/* The subgraph list (6.6): opens under the graph's name in the breadcrumb. */
+.anim-graph-menu { position: fixed; z-index: 30; min-width: 260px; }
+.anim-graph-list { display: flex; flex-direction: column; }
+.anim-graph-row { display: flex; align-items: center; gap: 8px; }
+.anim-graph-open { flex: 1 1 auto; padding: 6px 0; border: 0; color: var(--text); background: transparent; font-size: 12px; text-align: left; }
+.anim-graph-open[aria-current] { font-weight: 600; }
+.anim-graph-uses { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.anim-graph-actions { display: flex; flex-direction: column; gap: 4px; margin: 0 0 6px 4px; padding-left: 10px; border-left: 1px dotted var(--line); }
+.anim-graph-new { flex-wrap: wrap; }
+@media (pointer: coarse) {
+  .anim-graph-open { min-height: 44px; font-size: 14px; }
+  .anim-graph-row .anim-icon-button { min-width: 44px; min-height: 44px; }
+  .anim-graph-uses { font-size: 12px; }
+}
+/* On an iPad on its side the stage column is short in Full, under the format
+   notice and a dope sheet of several rows: the colour panel beside it takes
+   a lower square and smaller slots, so all its controls show and only the
+   swatches scroll. */
+@media (pointer: coarse) and (orientation: landscape) and (max-height: 820px) {
+  .anim-canvas .anim-colour-panel .anim-sv { height: 64px; }
+  .anim-canvas .anim-colour-panel .anim-colour-slots { width: 56px; height: 46px; }
+  .anim-canvas .anim-colour-panel .anim-colour-current { width: 34px; height: 34px; }
+  .anim-canvas .anim-colour-panel .anim-colour-second { left: 20px; top: 12px; width: 34px; height: 34px; }
+}

@@ -12,11 +12,11 @@ import {setFps, neighbourEdges, onionGhosts, edgeById, celsOf, nodeById, nodeLab
   tweenSpan, MAX_FPS} from './anim-model.js';
 import {newDrawingAt, useDrawing, makeUnique, linkToPrevious, holdBy, splitHold, insertSteps, deleteSteps, copyCels, pasteCels, clearCels, repeatBlock, retimeSteps,
   reverseSteps, runAt, drawingUses, drawingNumbers, drawingChoices, addLayer, renameLayer, moveLayer, setLayerGuide, setLayerHidden, duplicateLayer, deleteLayer,
-  REPEAT_MODES} from './anim-cels.js';
+  REPEAT_MODES, CLIP_MODES} from './anim-cels.js';
 import {LIGHT_TABLE} from './anim-composite.js';
 import {setParent, bakeTransform, simplifyKeys, setKeyCurves, deleteKeys, CURVE_PRESETS, PROPERTY_NAMES} from './anim-motion.js';
 import {createDopeSheet, TOUCH_HOLD_MS} from './anim-dopesheet.js';
-import {makeSubgraph, setClipEdge, clipEdgeLabel, clipUses} from './anim-subgraphs.js';
+import {makeSubgraph, setClipEdge, clipEdgeLabel, clipUses, clipTiming, setClipTiming, CLIP_MODE_NAMES, CLIP_RATE} from './anim-subgraphs.js';
 import {GHOST_MODES, TWEEN_MODES} from './anim-paint.js';
 import {icon} from './icons.js';
 
@@ -26,6 +26,10 @@ export const MAX_GHOSTS = 3;
 export const ONION_OPACITY = {min: 10, max: 100, step: 10};
 const text = value => String(value).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 const TEXT_TARGETS = 'input,textarea,select,[contenteditable],dialog';
+// A refused menu item is disabled with the reason as its title. A touch
+// screen shows no titles: there a tap on the item (which takes no pointer
+// events, anim-view.css) writes data-reason out under it (explainRefusal).
+const reasonOf = refused => refused ? ` data-reason="${text(refused)}"` : '';
 const now = () => globalThis.performance?.now() ?? Date.now();
 // The buttons that open a popover toggle it, so a press on them is not a
 // press outside it.
@@ -482,6 +486,7 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     if (kind === 'layer') return layerContent(edge);
     if (kind === 'key') return keyContent(edge);
     if (kind === 'insert') return insertContent();
+    if (kind === 'clip') return clipContent(edge);
     if (kind === 'use') return useContent(edge, f);
     if (kind === 'repeat') return repeatContent(edge, selection);
     const can = editable(), d = doc(), layer = sheet.layer, drawing = layerById(graphOfEdge(d, edge.id), layer)?.kind === 'drawing';
@@ -495,7 +500,7 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
       if (!can) return null;
       try { make();return null; } catch (error) { return error.message; }
     };
-    const item = (data, label, refused, title) => `<button role="menuitem" data-${data} title="${text(refused ?? title)}" ${can && refused === null ? '' : 'disabled'}>${label}</button>`;
+    const item = (data, label, refused, title) => `<button role="menuitem" data-${data} title="${text(refused ?? title)}"${reasonOf(can && refused)} ${can && refused === null ? '' : 'disabled'}>${label}</button>`;
     const here = (make, options = {}) => refusal(() => make(d, edge.id, f.index, {layer, ...options}));
     return [
       item('new-drawing', 'New drawing here', here(newDrawingAt), 'A new blank drawing from this step to the end of the hold'),
@@ -563,8 +568,8 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
       if (!can) return 'The animation cannot be changed now';
       try { make();return null; } catch (error) { return error.message; }
     };
-    const toggleItem = (data, on, label, refused, title) => `<button class="anim-choice" data-${data} aria-pressed="${on}" title="${text(refused ?? title)}" ${refused ? 'disabled' : ''}>${label}</button>`;
-    const item = (data, label, refused, title) => `<button role="menuitem" data-${data} title="${text(refused ?? title)}" ${refused ? 'disabled' : ''}>${label}</button>`;
+    const toggleItem = (data, on, label, refused, title) => `<button class="anim-choice" data-${data} aria-pressed="${on}" title="${text(refused ?? title)}"${reasonOf(refused)} ${refused ? 'disabled' : ''}>${label}</button>`;
+    const item = (data, label, refused, title) => `<button role="menuitem" data-${data} title="${text(refused ?? title)}"${reasonOf(refused)} ${refused ? 'disabled' : ''}>${label}</button>`;
     return `<label class="anim-layer-rename">Name<input data-layer-rename maxlength="64" autocomplete="off" value="${text(layer.name)}" placeholder="${text(label)}" ${can ? '' : 'disabled'}></label>
       <div class="anim-popover-row" role="group" aria-label="${text(label)} while you draw">
         ${toggleItem('layer-shown', view.shown, `${icon(view.shown ? 'eye' : 'eye-slash')}<span>Shown</span>`, null, 'Shown on the stage while you draw; hiding it leaves the animation unchanged')}
@@ -593,7 +598,7 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
       <div class="anim-layer-items" role="group" aria-label="Combine animations">
         ${layer.kind === 'clip' ? clipControls(d, edge, layer, can) : ''}
         ${item('layer-insert', 'Insert animation…', can ? null : 'The animation cannot be changed now', 'Copy another animation into this one as a subgraph, played by a new clip layer above this one')}
-        ${layer.kind === 'drawing' ? (() => {
+        ${layer.kind === 'drawing' || layer.kind === 'clip' ? (() => {
           const rows = subgraphLayers(layer.id), many = rows.length > 1;
           return item('layer-make-subgraph', many ? `Make subgraph of ${rows.length} layers` : 'Make subgraph', refusal(() => makeSubgraph(d, graphId, rows)),
             many ? `Move the ${rows.length} selected layers into one subgraph, played by a clip layer in their place; the animation looks the same`
@@ -616,7 +621,28 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     return `<label class="anim-layer-rename" title="The edge of ${text(child.name)} this clip plays on this edge, over and over">Plays<select data-clip-edge ${can ? '' : 'disabled'}>
         <option value="">Nothing here</option>${child.edges.map(other => `<option value="${other.id}" ${other.id === current ? 'selected' : ''}>${text(clipEdgeLabel(child, other))} · ${other.steps} ${other.steps === 1 ? 'step' : 'steps'}</option>`).join('')}
       </select></label>
+      <button role="menuitem" data-layer-clip-timing title="How it plays here: loop, once or ping-pong, its speed and the step it starts at" ${can && current !== null ? '' : 'disabled'}>Clip settings…</button>
       <button role="menuitem" data-layer-enter title="Open ${text(child.name)} to draw in it; the breadcrumb above the drawing leads back">Enter ${text(child.name)}</button>`;
+  }
+  // Clip settings… (6.6, Retime clip): how the clip plays its edge here, as
+  // a loop, once then empty, once then hold or ping-pong, at 0.25 to 4 times
+  // its speed, from a step of its own. Each change is one undo step and the
+  // settings stay open.
+  function clipContent(edge) {
+    const d = doc(), graph = graphOfEdge(d, edge.id), layer = layerById(graph, popover.layer), timing = layer && clipTiming(d, edge.id, layer.id);
+    if (!timing) return '<p class="anim-popover-note">This clip plays nothing on this edge; choose what it plays in its layer menu first.</p>';
+    const child = graphById(d, layer.graph), played = child.edges.find(other => other.id === contentOf(edge, layer.id).edge), can = editable() ? '' : 'disabled';
+    const titles = {loop: 'Again and again', once: 'Once, then nothing until the edge ends', hold: 'Once, then its last step until the edge ends', 'ping-pong': 'Forwards, then backwards, and again'};
+    return `<p class="anim-popover-note">${text(layerLabel(graph, layer))} plays ${text(child.name)} › ${text(clipEdgeLabel(child, played))} (${played.steps} ${played.steps === 1 ? 'step' : 'steps'}) on this edge:</p>
+      <div class="anim-popover-row" role="group" aria-label="Mode">${CLIP_MODES.map(mode => choice('clip-mode', mode, timing.mode === mode, CLIP_MODE_NAMES[mode], null, titles[mode])).join('')}</div>
+      <div class="anim-popover-row">
+        <label class="anim-clip-field" title="Child steps per step: 2 plays it twice as fast, 0.5 half as fast">Speed ×<input type="number" data-clip-rate data-focus="clip-rate" min="${CLIP_RATE.min}" max="${CLIP_RATE.max}" step="${CLIP_RATE.step}" value="${timing.rate}" inputmode="decimal" aria-label="Speed" ${can}></label>
+        <label class="anim-clip-field" title="The step of ${text(clipEdgeLabel(child, played))} it starts at">Start at<input type="number" data-clip-start data-focus="clip-start" min="1" max="${played.steps}" step="1" value="${timing.start + 1}" inputmode="numeric" aria-label="Start step" ${can}></label>
+      </div>`;
+  }
+  function clipSettings(change) {
+    const edge = activeEdge(), layer = popover?.layer;
+    if (edge && layer !== null && layer !== undefined) layerEdit(d => setClipTiming(d, edge.id, layer, change));
   }
   // Insert animation…: the other animations of this kind; one of another
   // size is listed but refused, with the reason written under the list, as a
@@ -650,7 +676,7 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     if (!selection) return '<p class="anim-popover-note">No key at this step.</p>';
     const tracks = contentOf(edge, layer).tracks, curves = new Set(Object.keys(selection).map(property => JSON.stringify(tracks[property].find(key => key.t === step).curve ?? null)));
     const refusal = make => { try { make();return null; } catch (error) { return error.message; } };
-    const item = (data, label, refused, title, current = false) => `<button role="menuitem" data-${data} ${current ? 'aria-current="true"' : ''} title="${text(refused ?? title)}" ${refused ? 'disabled' : ''}>${current ? '✓ ' : ''}${label}</button>`;
+    const item = (data, label, refused, title, current = false) => `<button role="menuitem" data-${data} ${current ? 'aria-current="true"' : ''} title="${text(refused ?? title)}"${reasonOf(refused)} ${refused ? 'disabled' : ''}>${current ? '✓ ' : ''}${label}</button>`;
     const curve = (name, label, title) => item(`sheet-key-curve="${name}"`, label, refusal(() => setKeyCurves(d, edge.id, layer, selection, CURVE_PRESETS[name])), title,
       curves.size === 1 && curves.has(JSON.stringify(CURVE_PRESETS[name])));
     const names = Object.keys(selection).map(property => PROPERTY_NAMES[property] ?? property).join(', ');
@@ -676,7 +702,7 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
       <button class="anim-popover-action" data-repeat-run title="One undo step">Repeat ${steps(start, end)} over ${steps(end + 1, until)}</button>`;
   }
   // The popovers that edit the document.
-  const EDITS = ['cel', 'use', 'repeat', 'key', 'insert'];
+  const EDITS = ['cel', 'use', 'repeat', 'key', 'insert', 'clip'];
   function openPopover(kind, {x = 0, y = 0, anchor = null, layer = null, step = null} = {}) {
     if (!activeEdge() || (EDITS.includes(kind) && !editable())) return;
     // The layer menu's header or button closes the menu it opened.
@@ -701,8 +727,9 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     const {kind} = popover;
     pop.hidden = false;pop.dataset.kind = kind;
     pop.setAttribute('role', kind === 'cel' || kind === 'key' ? 'menu' : 'group');
-    pop.setAttribute('aria-label', {cel: 'Cel menu', use: 'Use drawing', repeat: 'Repeat', onion: 'Onion skin settings', more: 'More', light: 'Light table', layer: 'Layer menu', key: 'Key menu', insert: 'Insert animation'}[kind]);
+    pop.setAttribute('aria-label', {cel: 'Cel menu', use: 'Use drawing', repeat: 'Repeat', onion: 'Onion skin settings', more: 'More', light: 'Light table', layer: 'Layer menu', key: 'Key menu', insert: 'Insert animation', clip: 'Clip settings'}[kind]);
     pop.innerHTML = popoverContent(kind);
+    showRefusal();
     if (kind === 'use') for (const canvas of pop.querySelectorAll('[data-use-thumb]')) copyThumbnail(canvas, sheet.thumbnail(Number(canvas.dataset.useThumb)));
     const button = popover.anchor && bar.querySelector(`[data-focus="${popover.anchor}"]`);
     // The bar button it opened from is gone (Full has no More), so it closes.
@@ -773,8 +800,30 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
   });
   pop.addEventListener('click', event => {
     const button = event.target.closest('button');
-    if (button && !button.disabled && !button.closest('.anim-stepper')) act(button);
+    if (button && !button.disabled && !button.closest('.anim-stepper')) { if (popover) popover.why = null;act(button); }
+    else if (!button) explainRefusal(event);
   });
+  // A tap on a refused item of a menu, on a touch screen, lands on the menu
+  // under it: its reason is written out under the item until the menu closes
+  // or another item acts. The item is found by its first data attribute,
+  // so the note survives the menu's re-rendering.
+  function explainRefusal(event) {
+    const inside = box => event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom;
+    const item = [...pop.querySelectorAll('button:disabled[data-reason]')].find(button => inside(button.getBoundingClientRect()));
+    if (!item || !popover) return;
+    const name = item.getAttributeNames().find(attribute => attribute.startsWith('data-') && attribute !== 'data-reason');
+    popover.why = {selector: `[${name}="${item.getAttribute(name).replace(/["\\]/g, '\\$&')}"]`, text: item.dataset.reason};
+    showRefusal();
+  }
+  function showRefusal() {
+    pop.querySelector('[data-menu-why]')?.remove();
+    const item = popover?.why && pop.querySelector(popover.why.selector);
+    if (!item) return;
+    const note = document.createElement('p');
+    note.className = 'anim-popover-note anim-menu-why';note.dataset.menuWhy = '';note.setAttribute('role', 'status');
+    note.textContent = popover.why.text;
+    item.after(note);
+  }
   function act(button) {
     const is = selector => button.matches(selector), from = popover;
     // Cel menu items close the menu first, so the edit's events find it gone.
@@ -796,7 +845,8 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     else if (is('[data-parent-context]')) session.setParentShown(!session.parentShown);
     else if (is('[data-add-layer]')) { if (popover?.kind === 'more') closePopover();addDrawingLayer(); }
     else if (is('[data-clear-cels]')) clearSelected();
-    else if (is('[data-layer-shown],[data-layer-locked],[data-layer-guide],[data-layer-hide],[data-layer-up],[data-layer-down],[data-layer-duplicate],[data-layer-delete],[data-layer-simplify],[data-layer-bake],[data-layer-make-subgraph],[data-layer-enter]')) layerAction(button, from);
+    else if (is('[data-layer-shown],[data-layer-locked],[data-layer-guide],[data-layer-hide],[data-layer-up],[data-layer-down],[data-layer-duplicate],[data-layer-delete],[data-layer-simplify],[data-layer-bake],[data-layer-make-subgraph],[data-layer-enter],[data-layer-clip-timing]')) layerAction(button, from);
+    else if (is('[data-clip-mode]')) clipSettings({mode: button.dataset.clipMode});
     else if (is('[data-layer-insert]')) openPopover('insert', {x: from?.x, y: from?.y, layer: from?.layer});
     else if (is('[data-insert-animation]')) insertChosen(button.dataset.insertAnimation, from);
     else if (is('[data-sheet-key-curve],[data-sheet-key-delete]')) keyAction(button, from);
@@ -847,6 +897,7 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     else if (is('[data-layer-bake]')) layerEdit(doc => bakeTransform(doc, edge.id, id));
     else if (is('[data-layer-make-subgraph]')) layerEdit((doc, g) => makeSubgraph(doc, g, subgraphLayers(id)), {select: true});
     else if (is('[data-layer-enter]')) session.enterClip?.(id);
+    else if (is('[data-layer-clip-timing]')) openPopover('clip', {x: from.x, y: from.y, layer: id});
     else {
       layerEdit((doc, g) => moveLayer(doc, g, id, index + (is('[data-layer-up]') ? 1 : -1)));
       openPopover('layer', {x: from.x, y: from.y, layer: id});
@@ -885,6 +936,8 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
       const id = popover.layer, edge = activeEdge();
       layerEdit(d => setClipEdge(d, edge.id, id, input.value === '' ? null : Number(input.value)));
     }
+    else if (input.matches('[data-clip-rate]') && popover?.kind === 'clip') clipSettings({rate: Number(input.value)});
+    else if (input.matches('[data-clip-start]') && popover?.kind === 'clip') clipSettings({start: Math.round(Number(input.value)) - 1});
     else if (input.matches('[data-layer-parent]') && popover?.kind === 'layer') {
       const id = popover.layer;
       layerEdit((d, g) => setParent(d, g, id, input.value === '' ? null : Number(input.value)));
@@ -933,7 +986,7 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     if (playing && activeEdge()?.id !== playEdge) stop();
     // The layer menu belongs to its layer: it closes when another becomes
     // active, or when its layer is gone.
-    if (popover?.kind === 'layer' && popover.layer !== sheet.layer && !['frame', 'parameters', 'layers'].includes(event.reason)) closePopover();
+    if (['layer', 'clip'].includes(popover?.kind) && popover.layer !== sheet.layer && !['frame', 'parameters', 'layers'].includes(event.reason)) closePopover();
     sheet.update(event);
     renderBar();
     // Playback rebuilds the bar on every step; an open popover is left alone then.

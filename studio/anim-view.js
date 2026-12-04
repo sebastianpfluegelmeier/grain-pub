@@ -22,7 +22,7 @@ import {createAnimationCanvas} from './anim-canvas.js';
 import {createAnimationTimeline} from './anim-timeline.js';
 import {sheetSizes, MIN_FULL_HEIGHT} from './anim-dopesheet.js';
 import {changeDrawingRate, RATE_FACTORS} from './anim-cels.js';
-import {insertAnimation, clipFault, clipTarget} from './anim-subgraphs.js';
+import {insertAnimation, clipFault, clipTarget, graphUses, renameSubgraph, duplicateSubgraph, deleteSubgraph, newSubgraph, newSubgraphName} from './anim-subgraphs.js';
 import {worldMatrix} from './anim-motion.js';
 // Format 2, which the editor only validates (through anim-format.js) until
 // it opens such files in M6.
@@ -75,6 +75,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     </aside>
     <section class="anim-canvas-area" aria-label="Drawing">
       <header class="anim-document" data-document></header>
+      <div class="anim-popover anim-graph-menu" data-graph-menu-panel role="dialog" aria-label="Subgraphs" hidden></div>
       <div class="anim-format-notice" data-format-notice role="status" hidden>
         <div class="anim-format-notice-line"><p data-notice-summary>Saved in format 2 — older builds can't open it.</p><button data-notice-details aria-expanded="false" title="The whole notice: why it is format 2 and how to undo it">details</button><button data-notice-flat>Duplicate as flattened</button><button class="anim-icon-button" data-notice-dismiss aria-label="Dismiss" title="Dismiss">${icon('x')}</button></div>
         <p class="anim-format-notice-details" data-notice-text hidden></p></div>
@@ -205,9 +206,27 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
   const stepperMove = event => {
     if (stepping?.pointerId === event.pointerId && Math.hypot(event.clientX - stepping.x, event.clientY - stepping.y) > STEPPER_SLOP) endStepping(false);
   };
-  const stepperEnd = event => { if (stepping?.pointerId === event.pointerId) endStepping(event.type === 'pointerup'); };
+  // A finger or the Pencil changes the field on release, and the edit can
+  // move what is under it (the format notice appears above the tools), so
+  // the click the browser sends after the release goes nowhere; a new press
+  // ends that.
+  let swallowClick = 0;
+  const stepperEnd = event => {
+    if (stepping?.pointerId !== event.pointerId) return;
+    if (event.type === 'pointerup' && (event.pointerType === 'touch' || event.pointerType === 'pen')) swallowClick = performance.now() + 600;
+    endStepping(event.type === 'pointerup');
+  };
+  const stepperClick = event => {
+    if (!swallowClick) return;
+    const late = performance.now() > swallowClick;
+    swallowClick = 0;
+    if (!late) { event.preventDefault();event.stopPropagation(); }
+  };
+  const stepperPress = () => { swallowClick = 0; };
   window.addEventListener('pointermove', stepperMove);
   for (const type of ['pointerup', 'pointercancel']) window.addEventListener(type, stepperEnd);
+  window.addEventListener('click', stepperClick, true);
+  window.addEventListener('pointerdown', stepperPress, true);
   // The keyboard and assistive tools press the button without a pointer.
   parent.addEventListener('click', event => {
     const button = event.target.closest?.('.anim-stepper [data-step]');
@@ -1103,16 +1122,115 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
       ${breadcrumb()}
       ${collapsible ? toggle('graph', 'Graph') : ''}
       ${conflict ? `<div class="anim-conflict" role="alert"><p>${text(conflict)}</p><button data-reload>Reload</button><button data-overwrite>Overwrite</button></div>` : ''}`;
+    if (graphMenu.open) renderGraphMenu();
   }
-  // The breadcrumb of the graph on show (6.6), "Main › walk", while a
-  // subgraph is on show: each part but the last goes back to its graph.
+  // The breadcrumb of the graph on show (6.6), "Main › walk": each part but
+  // the last goes back to its graph, and the last, the graph on show, opens
+  // the subgraph list (the switcher). A vector animation has no subgraphs.
   function breadcrumb() {
-    if (!open || path.length < 2) return '';
+    if (!open || isVectorDocument(open.doc)) return '';
     const names = path.map(step => step.graph === 0 ? 'Main' : graphById(open.doc, step.graph)?.name ?? '?');
     return `<nav class="anim-breadcrumb" aria-label="Graph on show">${names.map((name, index) => index === names.length - 1
-      ? `<span aria-current="page">${text(name)}</span>`
+      ? `<button data-graph-menu aria-current="page" aria-haspopup="dialog" aria-expanded="${graphMenu.open}" title="All subgraphs: open, rename, duplicate or delete one, or make a new one">${text(name)} <span aria-hidden="true">▾</span></button>`
       : `<button data-graph-crumb="${path[index].graph}" title="Back to ${text(name)}">${text(name)}</button><span aria-hidden="true">›</span>`).join('')}</nav>`;
   }
+
+  // The subgraph list (6.6, the switcher): Main and every subgraph, with how
+  // often it is used; a subgraph's "…" opens Rename, Duplicate and Delete,
+  // which is refused, with the uses written out, while a layer plays it.
+  // New subgraph adds one with a clip layer for it in the graph on show.
+  // `expanded` is the subgraph whose actions show; `message` the last
+  // refusal or result.
+  const graphMenu = {open: false, expanded: null, message: '', doc: null};
+  const graphPanel = $('[data-graph-menu-panel]');
+  function graphMenuContent() {
+    const d = open.doc, can = !conflict, uses = id => graphUses(d, id).length;
+    const used = id => uses(id) ? `used ${uses(id) === 1 ? 'once' : `${uses(id)} times`}` : 'not used';
+    const refusal = make => { try { make();return null; } catch (error) { return error.message; } };
+    const rows = (d.graphs ?? []).map(graph => {
+      const expanded = graphMenu.expanded === graph.id, refused = refusal(() => deleteSubgraph(d, graph.id));
+      return `<div class="anim-graph-row"><button class="anim-graph-open" data-graph-open="${graph.id}" ${shownGraph === graph.id ? 'aria-current="true"' : ''} title="Open ${text(graph.name)}">${text(graph.name)}</button>
+        <span class="anim-graph-uses">${used(graph.id)}</span>
+        <button class="anim-icon-button" data-graph-more="${graph.id}" aria-expanded="${expanded}" aria-label="Rename, duplicate or delete ${text(graph.name)}" title="Rename, duplicate or delete ${text(graph.name)}">${icon('dots-three')}</button></div>
+        ${expanded ? `<div class="anim-graph-actions">
+          <label class="anim-layer-rename">Name<input data-graph-rename="${graph.id}" maxlength="64" autocomplete="off" value="${text(graph.name)}" ${can ? '' : 'disabled'}></label>
+          <div class="anim-popover-row"><button class="anim-choice" data-graph-duplicate="${graph.id}" title="A copy of ${text(graph.name)} that shares its drawings; nothing plays it yet" ${can ? '' : 'disabled'}>Duplicate</button>
+          <button class="anim-choice" data-graph-delete="${graph.id}" title="${text(refused ?? `Delete ${graph.name} and the drawings only it shows (undo brings it back)`)}" ${can && !refused ? '' : 'disabled'}>Delete</button></div>
+          ${refused ? `<p class="anim-popover-note" data-graph-refusal>${text(refused)}</p>` : ''}</div>` : ''}`;
+    });
+    return `${graphMenu.message ? `<p class="anim-popover-note anim-graph-message" role="status" data-graph-message>${text(graphMenu.message)}</p>` : ''}
+      <div class="anim-graph-list">
+        <div class="anim-graph-row"><button class="anim-graph-open" data-graph-open="0" ${shownGraph === 0 ? 'aria-current="true"' : ''} title="Open the main graph">Main</button><span class="anim-graph-uses">the animation</span></div>
+        ${rows.join('') || '<p class="anim-popover-note">No subgraphs yet.</p>'}
+      </div>
+      <div class="anim-popover-row anim-graph-new"><label class="anim-layer-rename">New<input data-graph-new-name maxlength="64" autocomplete="off" value="${text(newSubgraphName(d))}" aria-label="Name of the new subgraph" ${can ? '' : 'disabled'}></label>
+        <button class="anim-choice" data-graph-new title="A subgraph with a state start, a 1-step loop and a blank drawing, played by a new clip layer of the graph on show" ${can ? '' : 'disabled'}>New subgraph</button></div>`;
+  }
+  function renderGraphMenu() {
+    // It belongs to the animation it was opened in.
+    const button = $('[data-graph-menu]');
+    if (!graphMenu.open || !open || !button || graphMenu.doc !== open.doc) { graphPanel.hidden = true;graphPanel.replaceChildren();graphMenu.open = false;return; }
+    graphPanel.innerHTML = graphMenuContent();
+    graphPanel.hidden = false;
+    const box = button.getBoundingClientRect(), top = Math.round(box.bottom + 4);
+    graphPanel.style.top = top + 'px';
+    graphPanel.style.maxHeight = Math.max(160, (globalThis.innerHeight ?? 800) - top - 8) + 'px';
+    graphPanel.style.left = Math.max(8, Math.min(Math.round(box.left), (globalThis.innerWidth ?? 1024) - graphPanel.offsetWidth - 8)) + 'px';
+  }
+  function setGraphMenu(next) {
+    graphMenu.open = next;graphMenu.expanded = null;graphMenu.message = '';graphMenu.doc = open?.doc ?? null;
+    $('[data-graph-menu]')?.setAttribute('aria-expanded', String(next));
+    renderGraphMenu();
+  }
+  // A subgraph edit from the list: one undo step; a refusal is written in the list.
+  function graphEdit(make, done = () => {}) {
+    try {
+      const edit = make(open.doc), result = session.edit(edit.change, edit);
+      graphMenu.message = '';
+      if (result) done(result);
+    } catch (error) { graphMenu.message = error.message || String(error); }
+    renderGraphMenu();
+  }
+  function newSubgraphHere() {
+    const name = graphPanel.querySelector('[data-graph-new-name]')?.value.trim() ?? '', graph = graphById(open.doc, session.graph);
+    const active = graph && layerById(graph, session.layer), at = active ? graph.layers.indexOf(active) + 1 : undefined;
+    graphEdit(d => newSubgraph(d, session.graph, {name: name || undefined, at}), result => {
+      setGraphMenu(false);
+      session.selectLayer(result.layer);
+    });
+  }
+  graphPanel.addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button || button.disabled || !open) return;
+    const id = name => Number(button.dataset[name]);
+    if (button.dataset.graphOpen !== undefined) { setGraphMenu(false);session.setGraph(id('graphOpen')); }
+    else if (button.dataset.graphMore !== undefined) { graphMenu.expanded = graphMenu.expanded === id('graphMore') ? null : id('graphMore');graphMenu.message = '';renderGraphMenu(); }
+    else if (button.dataset.graphDuplicate !== undefined) graphEdit(d => duplicateSubgraph(d, id('graphDuplicate')), result => {
+      graphMenu.expanded = result.graph;graphMenu.message = `Duplicated as ${graphById(open.doc, result.graph)?.name}; nothing plays it yet.`;
+    });
+    else if (button.dataset.graphDelete !== undefined) {
+      const name = graphById(open.doc, id('graphDelete'))?.name;
+      graphEdit(d => deleteSubgraph(d, id('graphDelete')), () => { graphMenu.expanded = null;graphMenu.message = `Deleted ${name}; undo brings it back.`; });
+    }
+    else if (button.matches('[data-graph-new]')) newSubgraphHere();
+  });
+  graphPanel.addEventListener('change', event => {
+    const input = event.target;
+    if (!open || input.dataset.graphRename === undefined) return;
+    const graph = graphById(open.doc, Number(input.dataset.graphRename));
+    if (graph && input.value.trim() !== graph.name) graphEdit(d => renameSubgraph(d, graph.id, input.value));
+  });
+  graphPanel.addEventListener('keydown', event => {
+    if (event.key === 'Escape') { event.preventDefault();event.stopPropagation();setGraphMenu(false);$('[data-graph-menu]')?.focus({preventScroll: true});return; }
+    if (event.key !== 'Enter') return;
+    if (event.target.matches?.('[data-graph-new-name]')) { event.preventDefault();newSubgraphHere(); }
+    else if (event.target.matches?.('[data-graph-rename]')) { event.preventDefault();event.target.blur(); }
+  });
+  // A press outside the list closes it; the switcher's own press toggles it.
+  const outsideGraphMenu = event => {
+    if (graphMenu.open && !graphPanel.contains(event.target) && !event.target.closest?.('[data-graph-menu]') && !event.target.closest?.('.studio-dropdown')) setGraphMenu(false);
+  };
+  document.addEventListener('pointerdown', outsideGraphMenu, true);
   function applyPanels() {
     parent.classList.toggle('anim-list-hidden', collapsible && Boolean(open) && hidden.list);
     parent.classList.toggle('anim-graph-hidden', collapsible && Boolean(open) && hidden.graph);
@@ -1170,6 +1288,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     else if (event.target.closest('[data-resize-canvas]')) openResizeDialog();
     else if (event.target.closest('[data-rate-change]')) openRateDialog();
     else if (event.target.closest('[data-graph-crumb]')) session.setGraph(Number(event.target.closest('[data-graph-crumb]').dataset.graphCrumb));
+    else if (event.target.closest('[data-graph-menu]')) setGraphMenu(!graphMenu.open);
     else if (event.target.closest('[data-reload]')) await reload();
     else if (event.target.closest('[data-overwrite]')) await overwrite();
   });
@@ -1443,10 +1562,13 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     status: () => ({dirty, saving: Boolean(savePromise), conflict, error: saveError}),
     destroy() {
       clearTimeout(saveTimer);
+      document.removeEventListener('pointerdown', outsideGraphMenu, true);
       window.removeEventListener('blur', saveOnBlur);
       window.removeEventListener('beforeunload', saveOnUnload);
       window.removeEventListener('pagehide', saveOnUnload);
       window.removeEventListener('pointermove', stepperMove);
+      window.removeEventListener('click', stepperClick, true);
+      window.removeEventListener('pointerdown', stepperPress, true);
       for (const type of ['pointerup', 'pointercancel']) window.removeEventListener(type, stepperEnd);
       stepperObserver?.disconnect();
       barObserver?.disconnect();
