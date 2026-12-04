@@ -7,7 +7,7 @@
 
 import {icon} from './icons.js';
 import {nodeLabel, tidyPositions, addNode, renameNode, moveNode, deleteNode, addEdge, reverseEdge, setBidirectional, setCancelable,
-  duplicateEdge, deleteEdge, graphWarnings, nodeById, edgeById, loopsOf, edgesOf, isLoop, setEdgeLength} from './anim-model.js';
+  duplicateEdge, deleteEdge, graphWarnings, nodeById, edgeById, loopsOf, edgesOf, isLoop, setEdgeLength, graphById} from './anim-model.js';
 import {MIN_EDGE_LENGTH, MAX_EDGE_LENGTH} from './anim-vector.js';
 
 // A state is a box. An edge attaches to the side that faces the other state
@@ -86,7 +86,9 @@ export function createAnimationGraph({parent, details, session, confirm: ask = m
   let preview = null, highlight = null;
   const textWidths = new Map();
 
-  const doc = () => session.doc;
+  // The graph on show (6.6): the document for the main graph, else the
+  // subgraph object, which holds nodes and edges under the same names.
+  const doc = () => { const d = session.doc;return d && (graphById(d, session.graph) ?? d); };
   const selection = () => session.selection;
   const editable = () => Boolean(doc()) && !session.readOnly && !preview;
   function message(value = '') { statusLine.textContent = value; }
@@ -94,7 +96,7 @@ export function createAnimationGraph({parent, details, session, confirm: ask = m
   // ("A state named idle already exists"), so they are shown, not thrown.
   function run(change) {
     try {
-      const result = session.edit(change);
+      const result = session.edit(d => change(d, graphById(d, session.graph) ?? d));
       message('');
       return result;
     } catch (error) {
@@ -515,7 +517,7 @@ export function createAnimationGraph({parent, details, session, confirm: ask = m
   }
   function warningsMarkup(d) {
     const nameOf = id => text(nodeLabel(nodeById(d, id)));
-    const warnings = graphWarnings(d), lines = [];
+    const warnings = graphWarnings(session.doc, d), lines = [];
     for (const {from, to} of warnings.unreachable) {
       lines.push(`No route from <span class="anim-name">${nameOf(from)}</span> to ${to.map(id => `<span class="anim-name">${nameOf(id)}</span>`).join(', ')}. Requesting ${to.length === 1 ? 'it' : 'them'} there cuts without a transition.`);
     }
@@ -531,17 +533,17 @@ export function createAnimationGraph({parent, details, session, confirm: ask = m
     if (selected.kind === 'node') {
       const node = nodeById(d, selected.id), count = edgesOf(d, node.id).length;
       if (count && !ask(`Delete ${nodeLabel(node)} and its ${plural(count, 'edge')}?`)) return;
-      if (run(doc => deleteNode(doc, node.id))) session.select(null);
+      if (run((_, graph) => deleteNode(graph, node.id))) session.select(null);
     } else if (run(doc => deleteEdge(doc, selected.id))) session.select(null);
   }
   function addEdgeBetween(from, to) {
     // A loop is the resting animation of its state, and a request should be
     // able to leave it at once, so a new loop starts out cancelable.
-    const edge = run(doc => { const added = addEdge(doc, from, to);if (from === to) added.cancelable = true;return added; });
+    const edge = run(doc => { const added = addEdge(doc, from, to, {graph: session.graph});if (from === to) added.cancelable = true;return added; });
     if (edge) session.select({kind: 'edge', id: edge.id});
   }
   function addNodeAt(point) {
-    const node = run(doc => addNode(doc, {x: point.x, y: point.y}));
+    const node = run((_, graph) => addNode(graph, {x: point.x, y: point.y}));
     if (!node) return;
     // A state needs no name, so none is asked for; a double-click names it.
     session.select({kind: 'node', id: node.id});
@@ -569,7 +571,7 @@ export function createAnimationGraph({parent, details, session, confirm: ask = m
     if (input.matches('[data-node-name]')) {
       const name = input.value.trim();
       if (name === nodeById(doc(), selected.id)?.name) { input.value = name;return; }
-      if (run(doc => renameNode(doc, selected.id, name)) === undefined) input.value = nodeById(doc(), selected.id)?.name ?? '';
+      if (run((_, graph) => renameNode(graph, selected.id, name)) === undefined) input.value = nodeById(doc(), selected.id)?.name ?? '';
     } else if (input.matches('[data-bidirectional]')) {
       if (run(doc => setBidirectional(doc, selected.id, input.checked)) === undefined) input.checked = !input.checked;
     } else if (input.matches('[data-cancelable]')) {
@@ -621,7 +623,7 @@ export function createAnimationGraph({parent, details, session, confirm: ask = m
   function commitRename(leaving) {
     if (!renaming) return;
     const {id, input} = renaming, name = input.value.trim();
-    if (name !== nodeById(doc(), id)?.name && run(doc => renameNode(doc, id, name)) === undefined) {
+    if (name !== nodeById(doc(), id)?.name && run((_, graph) => renameNode(graph, id, name)) === undefined) {
       if (!leaving) { input.focus();input.select();return; }
     }
     renaming = null;input.remove();
@@ -806,7 +808,7 @@ export function createAnimationGraph({parent, details, session, confirm: ask = m
       if (event.type === 'pointercancel') { cancelGesture();return; }
       const g = gesture;
       gesture = null;release(event.pointerId);
-      if (g.type === 'move' && g.moved) run(doc => moveNode(doc, g.id, g.position.x, g.position.y));
+      if (g.type === 'move' && g.moved) run((_, graph) => moveNode(graph, g.id, g.position.x, g.position.y));
       else if (g.type === 'pan' && g.deselect && !g.moved) session.select(null);
       else if (g.type === 'edge') {
         const target = nodeAt(pointer(event), layout().boxes);
@@ -898,7 +900,7 @@ export function createAnimationGraph({parent, details, session, confirm: ask = m
   $('[data-tidy]').addEventListener('click', () => {
     if (!editable()) return;
     const spots = tidyPositions(doc(), node => 2 * baseBox(node, new Map()).hw);
-    if (run(doc => { for (const [id, spot] of spots) moveNode(doc, id, spot.x, spot.y);return true; })) fit();
+    if (run((_, graph) => { for (const [id, spot] of spots) moveNode(graph, id, spot.x, spot.y);return true; })) fit();
   });
   $('[data-play-graph]').addEventListener('click', () => onPlayGraph());
 
@@ -940,7 +942,7 @@ export function createAnimationGraph({parent, details, session, confirm: ask = m
   }
 
   function update(event) {
-    if (event.reason === 'open' || event.reason === 'close' || event.reason === 'reload') {
+    if (event.reason === 'open' || event.reason === 'close' || event.reason === 'reload' || event.reason === 'graph') {
       cancelGesture();cancelRename();message('');autoFit = true;highlight = null;
     } else if (event.reason !== 'select') autoFit = false;
     // Details first: their height decides the graph's size for the fit.

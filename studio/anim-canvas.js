@@ -24,7 +24,7 @@ import {HANDLES, MIN_SCALE, MAX_SCALE, hitRadius, startTransform, transformMatri
   flipTransform, turnTransform, mapPoint, unmapPoint} from './anim-handles.js';
 import {createColourPicker} from './anim-colour.js';
 import {poolOrder} from './anim-format.js';
-import {edgeById, celsOf, blankFrame, tweenSpan, tweenEdge, graphOfEdge, graphIdOf, layerById, layerLabel} from './anim-model.js';
+import {edgeById, celsOf, blankFrame, tweenSpan, tweenEdge, graphOfEdge, graphIdOf, layerById, layerLabel, contentOf} from './anim-model.js';
 import {drawingUses, makeUnique} from './anim-cels.js';
 import {compositeOf} from './anim-composite.js';
 import {worldMatrix, transformLayer, movePivot as moveLayerPivot, opaqueCentre, liftToLayer} from './anim-motion.js';
@@ -253,7 +253,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       <div class="anim-stage" data-stage>
         <canvas class="anim-display" tabindex="0" role="application" aria-label="Drawing canvas. B pen, E eraser, L line, R rectangle, U ellipse, G fill, I eyedropper, M select, Q lasso, W magic wand, T transform selection, V move layer. Right-click erases, Alt-click takes a colour, Shift adds to a selection and Alt subtracts, hold Space and drag to pan."></canvas>
         <p class="anim-stage-empty" hidden></p>
-        <p class="anim-stage-notice" data-stage-notice role="status" hidden><span data-notice-text></span><button type="button" data-make-unique hidden title="Give this hold its own copy of the drawing">Make unique</button></p>
+        <p class="anim-stage-notice" data-stage-notice role="status" hidden><span data-notice-text></span><button type="button" data-make-unique hidden title="Give this hold its own copy of the drawing">Make unique</button><button type="button" data-enter-clip hidden title="Open the subgraph this clip plays, to draw in it">Enter</button></p>
       </div>
       <div class="anim-stage-footer">
         <span class="anim-history" role="group" aria-label="History">
@@ -397,6 +397,8 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   // The Move layer tool (6.5) shows the composite, so the active layer's
   // drawing is never shown untransformed for it.
   const movingLayer = () => tool().kind === 'layer';
+  // The kind of the active layer on the active edge, or null.
+  const activeKind = () => { const f = session.frame, d = doc();return f && d ? layerById(graphOfEdge(d, f.edge), f.layer)?.kind ?? null : null; };
   // What the active layer is to the Move layer tool at the step: its
   // transform `t` as anim-handles.js takes it (the values shown, shares
   // included, and the pivot), the box its handles go around (the opaque
@@ -415,9 +417,15 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     const t = {x: value('x'), y: value('y'), rotation: value('rotation'), scale_x: value('scale_x'), scale_y: value('scale_y'),
       pivot: layer.pivot ? [...layer.pivot] : [d.width / 2, d.height / 2]};
     const outer = layer.parent === null || layer.parent === undefined ? null : layerById(graph, layer.parent);
-    const data = f.id === null ? null : d.pixels.get(f.id), mask = data && drawnMask(surface(d.format, d.width, d.height, data));
+    let data = f.id === null ? null : d.pixels.get(f.id);
+    // A clip's box goes around what its subgraph shows at this step.
+    if (layer.kind === 'clip') {
+      const entry = contentOf(edge, layer.id), cel = entry?.cels[f.index];
+      if (Number.isInteger(cel)) data = session.composite({graph: layer.graph, edge: entry.edge, step: cel})?.data ?? null;
+    }
+    const mask = data && drawnMask(surface(d.format, d.width, d.height, data));
     const box = (mask && maskBounds(mask, d.width)) ?? {x: 0, y: 0, w: d.width, h: d.height};
-    layerMemo = {key, value: {graphId, layer: layer.id, label: layerLabel(graph, layer), edge: edge.id, step: f.index, parameters, t, box,
+    layerMemo = {key, value: {graphId, layer: layer.id, kind: layer.kind, label: layerLabel(graph, layer), edge: edge.id, step: f.index, parameters, t, box,
       parent: outer ? worldMatrix(d, graph, outer, edge, f.index, parameters) : null}};
     return layerMemo.value;
   }
@@ -448,6 +456,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     if (notice.querySelector('[data-notice-text]').textContent !== text) notice.querySelector('[data-notice-text]').textContent = text;
     notice.hidden = !text;
     notice.querySelector('[data-make-unique]').hidden = !shared;
+    notice.querySelector('[data-enter-clip]').hidden = !(ready() && !movingLayer() && activeKind() === 'clip');
   }
   // Make unique from the notice: the run at the step gets its own copy.
   function uniqueHere() {
@@ -1506,12 +1515,19 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   }
   // The end of a Move layer drag. A tap on the crosshair, twice within
   // PIVOT_DOUBLE_TAP_MS, centres the pivot on the drawing's opaque bounds.
-  let pivotTap = 0;
+  let pivotTap = 0, clipTap = 0;
   function commitLayer(g) {
     clearTimeout(holdTimer);
     const s = g.state;
     try {
       let edit = layerEdit(g);
+      // A double-tap on a clip, off its crosshair, enters it (6.6).
+      if (!edit && !g.onCross && s.kind === 'clip') {
+        if (Date.now() - clipTap > PIVOT_DOUBLE_TAP_MS) { clipTap = Date.now();return; }
+        clipTap = 0;
+        session.enterClip?.(s.layer);
+        return;
+      }
       if (!edit && g.onCross) {
         if (Date.now() - pivotTap > PIVOT_DOUBLE_TAP_MS) { pivotTap = Date.now();return; }
         pivotTap = 0;
@@ -2177,6 +2193,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     else if (button.dataset.lasso) setToolOptions({lasso: button.dataset.lasso});
     else if (button.dataset.sample) setToolOptions({sample: button.dataset.sample});
     else if (button.matches('[data-make-unique]')) uniqueHere();
+    else if (button.matches('[data-enter-clip]')) session.enterClip?.();
     else if (button.dataset.polygon) { if (button.dataset.polygon === 'done') closePolygon();else cancelPolygon(); }
     else if (button.dataset.shapeFill) setToolOptions({shapeFill: {[toolId]: button.dataset.shapeFill}});
     else if (button.dataset.contiguous) setToolOptions({contiguous: {[toolId]: button.dataset.contiguous === 'true'}});

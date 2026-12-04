@@ -834,3 +834,14 @@ label.anim-property { flex-direction: row; color: var(--text); }
 @container (max-width: 480px) {
   .anim-vector-canvas, .anim-vector-canvas.previewing:has(.anim-parameter) { grid-template-columns: minmax(0, 1fr); }
 }
+/* A clip layer's row (6.6): one bar per stretch it plays, ticks where its
+   subgraph's edge starts again. */
+.anim-run.anim-clip-run { background: color-mix(in srgb, var(--accent) 16%, var(--bg)); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); color: var(--text); padding-left: 3px; }
+.anim-clip-run svg { flex: none; width: 12px; height: 12px; }
+.anim-clip-run .anim-run-number { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
+.anim-clip-tick { position: absolute; top: 0; bottom: 0; left: calc(var(--t) * var(--cell) - 1px); border-left: 1px dashed color-mix(in srgb, var(--accent) 60%, transparent); }
+/* The breadcrumb of the graph on show (6.6): Main › walk. */
+.anim-breadcrumb { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; font-size: 12px; }
+.anim-breadcrumb button { padding: 0; border: 0; border-bottom: 1px solid var(--accent); color: var(--text); background: transparent; font-size: 12px; }
+.anim-breadcrumb [aria-current] { font-weight: 600; }
+@media (pointer: coarse) { .anim-breadcrumb button { min-height: 44px; font-size: 14px; } .anim-breadcrumb { font-size: 14px; } }

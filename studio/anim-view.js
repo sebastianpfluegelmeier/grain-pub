@@ -22,6 +22,7 @@ import {createAnimationCanvas} from './anim-canvas.js';
 import {createAnimationTimeline} from './anim-timeline.js';
 import {sheetSizes, MIN_FULL_HEIGHT} from './anim-dopesheet.js';
 import {changeDrawingRate, RATE_FACTORS} from './anim-cels.js';
+import {insertAnimation, clipFault, clipTarget} from './anim-subgraphs.js';
 // Format 2, which the editor only validates (through anim-format.js) until
 // it opens such files in M6.
 import './anim-layers.js';
@@ -251,6 +252,9 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
   // the edge and step each graph was left at. View state.
   let shownGraph = 0, path = [{graph: 0, layer: null}];
   const places = new Map();
+  // The graph on show when each undo entry was recorded, so undo and redo
+  // show the graph they change.
+  const graphOfEntry = new WeakMap();
   // The active layer of each graph, by graph id, and the eye and lock of
   // layers by "<graph>:<layer>" as {hidden, locked}. View state (6.2).
   const activeLayers = new Map(), layerViews = new Map();
@@ -290,8 +294,16 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
       if (!open) throw new Error('Open an animation first.');
       if (conflict) throw new Error('Reload or overwrite the animation before editing it.');
       session.settle();
-      const result = recordEdit(open.history, open.doc, change, options);
+      // Every clip must still play (6.6): deleting a state or an edge a
+      // clip plays is refused here, and the edit rolled back.
+      const checked = d => {
+        const value = change(d), fault = clipFault(d);
+        if (fault) throw new Error(fault);
+        return value;
+      };
+      const result = recordEdit(open.history, open.doc, checked, options);
       if (result !== undefined) {
+        graphOfEntry.set(open.history.undo.at(-1), shownGraph);
         const frames = new Set(options.frames ?? []);
         composites.painted(frames);
         if (Number.isInteger(options.frameIndex)) frameIndex = options.frameIndex;
@@ -422,7 +434,47 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
       selection = target === null ? null : {kind: 'edge', id: target};
       activeEdge = target;playhead = 0;shapeIndex = null;
       frameIndex = Number.isInteger(step) ? step : target !== null && target === left?.edge ? left.step : 0;
+      renderDocument();
       notify('graph');
+    },
+    // Enters clip layer `layer` (default the active one) of the graph on
+    // show (6.6): its subgraph opens on the edge the clip plays here, at the
+    // step it shows now, and the breadcrumb grows. False when it is no clip.
+    enterClip(layer = session.layer) {
+      const f = session.frame, target = open && clipTarget(open.doc, session.graph, layer, f?.edge ?? null, f?.index ?? 0);
+      if (!target) return false;
+      session.setGraph(target.graph, {edge: target.edge ?? undefined, step: target.step, via: layer});
+      return true;
+    },
+    // Goes up one level of the breadcrumb; false on the main graph.
+    leaveGraph() {
+      if (path.length < 2) return false;
+      session.setGraph(path.at(-2).graph);
+      return true;
+    },
+    // The animations Insert animation… offers (6.6): the others of this
+    // pixel format, {key, name, refused}, where `refused` says why one of
+    // another size cannot go in.
+    insertChoices() {
+      if (!open || isVectorDocument(open.doc)) return [];
+      const d = open.doc;
+      return items.filter(item => keyOf(item) !== keyOf(open) && !item.error && (item.format ?? d.format) === d.format).map(item => ({
+        key: keyOf(item), name: item.name,
+        refused: Number.isInteger(item.width) && (item.width !== d.width || item.height !== d.height)
+          ? `${item.name} is ${item.width} × ${item.height} and this animation is ${d.width} × ${d.height}; resize one of them (Resize canvas…) to combine them` : null,
+      }));
+    },
+    // Insert animation (6.6): reads the listed animation `key` and copies it
+    // into the graph on show as a subgraph played by a new clip layer at
+    // `at`. One undo step; returns {layer, index, graph}.
+    async insertAnimation(key, {at} = {}) {
+      const item = items.find(entry => keyOf(entry) === key), target = open;
+      if (!target || !item) throw new Error('That animation is no longer in the list.');
+      const result = await api('animation?' + query({folder: item.folder, path: item.path}));
+      if (open !== target) return undefined;
+      const edit = insertAnimation(target.doc, decodeAnimation(result.bytes),
+        {graph: session.graph, at, name: item.name, origin: {folder: item.folder, path: item.path, revision: result.revision}});
+      return session.edit(edit.change, edit);
     },
     // The active layer of the graph on show (6.4): the one chosen last, else
     // the bottom drawing layer, else the top layer; null without layers.
@@ -603,7 +655,9 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
   // Components mounted into `regions`; each may implement update(event),
   // handleKey(event) and destroy().
   const parts = [];
-  const graph = createAnimationGraph({parent: regions.graph, details: regions.details, session, onPlayGraph: () => preview.toggle()});
+  // Play graph plays the main graph, so it leaves a subgraph first.
+  const graph = createAnimationGraph({parent: regions.graph, details: regions.details, session,
+    onPlayGraph: () => { if (!preview.active && session.graph !== 0) session.setGraph(0);preview.toggle(); }});
   // The timeline asks before the canvas, so its keys (, . N O) are not tool keys.
   const timeline = createAnimationTimeline({parent: regions.timeline, session, storage, onGhostsChange: () => canvas.draw(), onError,
     onTween: mode => canvas.tween(mode)});
@@ -722,6 +776,9 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     const entry = apply(open.history, open.doc);
     if (!entry) return false;
     composites.painted(entry.frames.keys());
+    // A step made in another graph shows that graph, where it was left.
+    const where = graphOfEntry.get(entry);
+    if (where !== undefined && where !== session.graph && graphById(open.doc, where)) session.setGraph(where);
     changed(reason, {entry});
     return true;
   }
@@ -989,8 +1046,18 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     const rate = isVectorDocument(doc) ? '' : `<button data-rate-change title="Change drawings per second, keep timing: every drawing stays on screen as long as before" ${conflict ? 'disabled' : ''}>Drawing rate…</button>`;
     host.innerHTML = `${collapsible ? toggle('list', 'Animations') : ''}<div class="anim-document-title"><h2>${text(open.name)}</h2><span class="anim-document-size">${doc.width} × ${doc.height} ${doc.format}</span>
       <button data-resize-canvas title="${resizeTitle}" ${conflict ? 'disabled' : ''}>Resize canvas…</button>${rate}</div>
+      ${breadcrumb()}
       ${collapsible ? toggle('graph', 'Graph') : ''}
       ${conflict ? `<div class="anim-conflict" role="alert"><p>${text(conflict)}</p><button data-reload>Reload</button><button data-overwrite>Overwrite</button></div>` : ''}`;
+  }
+  // The breadcrumb of the graph on show (6.6), "Main › walk", while a
+  // subgraph is on show: each part but the last goes back to its graph.
+  function breadcrumb() {
+    if (!open || path.length < 2) return '';
+    const names = path.map(step => step.graph === 0 ? 'Main' : graphById(open.doc, step.graph)?.name ?? '?');
+    return `<nav class="anim-breadcrumb" aria-label="Graph on show">${names.map((name, index) => index === names.length - 1
+      ? `<span aria-current="page">${text(name)}</span>`
+      : `<button data-graph-crumb="${path[index].graph}" title="Back to ${text(name)}">${text(name)}</button><span aria-hidden="true">›</span>`).join('')}</nav>`;
   }
   function applyPanels() {
     parent.classList.toggle('anim-list-hidden', collapsible && Boolean(open) && hidden.list);
@@ -1048,6 +1115,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     if (panel) togglePanel(panel.dataset.togglePanel);
     else if (event.target.closest('[data-resize-canvas]')) openResizeDialog();
     else if (event.target.closest('[data-rate-change]')) openRateDialog();
+    else if (event.target.closest('[data-graph-crumb]')) session.setGraph(Number(event.target.closest('[data-graph-crumb]').dataset.graphCrumb));
     else if (event.target.closest('[data-reload]')) await reload();
     else if (event.target.closest('[data-overwrite]')) await overwrite();
   });

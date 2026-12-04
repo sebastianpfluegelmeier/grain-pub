@@ -17,7 +17,8 @@
 // so is a finger while a mouse or Pencil press is in progress. It keeps no
 // scrollbars, so Compact stays as tall as 6.1 says.
 
-import {edgeById, graphOfEdge, graphIdOf, layerById, layerLabel, defaultLayerId, contentOf} from './anim-model.js';
+import {edgeById, graphOfEdge, graphIdOf, graphById, layerById, layerLabel, defaultLayerId, contentOf} from './anim-model.js';
+import {clipEdgeLabel} from './anim-subgraphs.js';
 import {MAX_EDGE_FRAMES} from './anim-format.js';
 import {celRuns, drawingUses, runAt, holdBy, moveSteps, moveCels, deleteSteps, moveLayer} from './anim-cels.js';
 import {surface, toRGBA, shrinkRGBA, checksum} from './anim-paint.js';
@@ -347,7 +348,7 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     if (drawn?.skeleton !== skeleton) { grid.innerHTML = skeleton;drawn = {skeleton, lanes: []}; }
     const lanes = grid.querySelectorAll('[data-sheet-lane]');
     shown.forEach((layer, index) => {
-      const html = (layer.kind === 'drawing' ? blocks(d, e, layer, pins) : '') + keys(e, layer);
+      const html = (layer.kind === 'drawing' ? blocks(d, e, layer, pins) : layer.kind === 'clip' ? clipBars(d, e, layer) : '') + keys(e, layer);
       if (drawn.lanes[index] !== html) { lanes[index].innerHTML = html;drawn.lanes[index] = html; }
     });
     fillThumbs(e);
@@ -390,6 +391,22 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
       const title = `Drawing ${run.number}, ${steps}${run.shared ? `, also shown at ${run.places} other place${run.places === 1 ? '' : 's'}` : ''}${pin ? ', pinned' : ''}`;
       const thumb = count >= 2 ? `<span class="anim-run-thumb anim-checker" data-thumb="${run.id}" style="aspect-ratio:${d.width} / ${d.height}"></span>` : '';
       return `<div class="anim-run${run.shared ? ' shared' : ''}${pin ? ' pinned' : ''}" ${place} data-id="${run.id}" title="${title}">${thumb}<span class="anim-run-number">${run.number}</span></div>`;
+    }).join('');
+  }
+  // A clip's row (6.6): a bar over each stretch of steps it plays, named
+  // after the edge of its subgraph, with a tick where that edge starts again.
+  function clipBars(d, e, layer) {
+    const entry = contentOf(e, layer.id), child = graphById(d, layer.graph), played = child?.edges.find(other => other.id === entry?.edge);
+    if (!entry || !played) return '';
+    const label = text(`${child.name} › ${clipEdgeLabel(child, played)}`), bars = [];
+    entry.cels.forEach((cel, step) => {
+      if (cel === null) return;
+      const last = bars.at(-1);
+      if (last && last.end === step - 1) last.end = step;else bars.push({start: step, end: step});
+    });
+    return bars.map(({start, end}) => {
+      const ticks = entry.cels.slice(start + 1, end + 1).flatMap((cel, index) => cel === 0 ? [`<i class="anim-clip-tick" style="--t:${index + 1}"></i>`] : []).join('');
+      return `<div class="anim-run anim-clip-run" style="--s:${start};--n:${end - start + 1}" data-clip-run title="Plays ${label}, ${start === end ? `step ${start + 1}` : `steps ${start + 1} to ${end + 1}`}. Enter it from the layer menu to draw in it">${icon('film-strip')}<span class="anim-run-number">${label}</span>${ticks}</div>`;
     }).join('');
   }
   // A diamond on each cel where the layer has a key on this edge, naming the

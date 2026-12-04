@@ -28,9 +28,10 @@
 // map of times, and of keys that land on one step the earlier stays.
 // Retime, Reverse, Repeat with Include keys and the rate change edit whole
 // tracks with anim-track.js, which pins ranges and reverses curves, as a map
-// of times cannot do. Edits that move steps refuse an edge a clip shows: M8
-// adds the clip cels of the parent edges to the plan as changes of their
-// own edges (`also`), which widens the scope with them.
+// of times cannot do. An edit that changes the steps of an edge a clip
+// shows adds the clip's regenerated cels on the parent edges to the plan as
+// changes of their own edges (clipFollowers), which widens the scope with
+// them; a clip without a generator (another tool's file) refuses it.
 
 import {MAX_FRAMES, MAX_PIXEL_BYTES, MAX_EDGE_FRAMES, poolOrder, validNodeName, drawingLayer, checkLimits, metadataFault} from './anim-format.js';
 import {MAX_COORDINATE} from './anim-layers.js';
@@ -185,6 +186,9 @@ function edgeEdit(doc, label, edgeId, plan) {
 // edges, each {edge, steps, cels, keys} with the same defaults.
 function planned(doc, edge, {steps = edge.steps, cels = new Map(), keys = null, tracks = null, also = [], add = [], result}) {
   const changes = [{edge, steps, cels, keys, tracks}, ...also.map(change => ({steps: change.edge.steps, cels: new Map(), keys: null, tracks: null, ...change}))];
+  // Clips that play an edge whose length changes follow it (6.6): their rows
+  // on the parent edges are regenerated, which widens the scope with them.
+  for (const change of changes.slice()) if (change.steps !== change.edge.steps) changes.push(...clipFollowers(doc, change.edge, change.steps));
   for (const change of changes) if (change.steps > MAX_EDGE_FRAMES) fail(`An edge can have at most ${MAX_EDGE_FRAMES} steps`);
   if (changes.some(change => change.cels.size)) {
     checkPool(doc, changes);
@@ -304,17 +308,61 @@ function deletion(edge, from, to) {
 }
 
 // A clip shows steps of its content edge by number (3.7), so moving the steps
-// of such an edge needs its clip cels remapped across the file (6.6, M8).
+// of such an edge needs its clip cels remapped across the file (6.6, M8). A
+// clip with a generator (one the editor made) is regenerated instead
+// (clipFollowers); one without, as another tool may write, is refused.
 function checkStepsMayMove(doc, edge) {
+  for (const {entry} of clipEntries(doc, edge.id)) {
+    if (!CLIP_MODES.includes(entry.generator?.mode)) fail(`Edge ${edgeLabel(doc, edge)} is shown by a clip, so its steps cannot move yet`);
+  }
+}
+
+// Every clip content entry of the file that plays edge `edgeId`, with the
+// edge it is on: [{edge, entry}].
+export function clipEntries(doc, edgeId) {
+  const found = [];
   for (const graph of allGraphs(doc)) {
     const clips = new Set((graph.layers ?? []).filter(layer => layer.kind === 'clip').map(layer => layer.id));
     if (!clips.size) continue;
-    for (const other of graph.edges) {
-      for (const entry of other.content ?? []) {
-        if (clips.has(entry.layer) && entry.edge === edge.id) fail(`Edge ${edgeLabel(doc, edge)} is shown by a clip, so its steps cannot move yet`);
-      }
-    }
+    for (const other of graph.edges) for (const entry of other.content ?? []) if (clips.has(entry.layer) && entry.edge === edgeId) found.push({edge: other, entry});
   }
+  return found;
+}
+
+// The modes of a clip's generator (6.6): Loop, Once then empty, Once then
+// hold and Ping-pong.
+export const CLIP_MODES = ['loop', 'once', 'hold', 'ping-pong'];
+
+// The cel a generator {start, mode, rate, from} gives step `s` of its row
+// when its content edge has M steps (6.6).
+export function generatedCel({start, mode, rate, from}, s, M) {
+  const raw = start + Math.floor((s - from) * rate + 1e-9);
+  if (mode === 'once') return raw < M ? raw : null;
+  if (mode === 'hold') return Math.min(raw, M - 1);
+  if (mode === 'ping-pong') {
+    if (M === 1) return 0;
+    const q = raw % (2 * M - 2);
+    return q < M ? q : 2 * M - 2 - q;
+  }
+  return raw % M;
+}
+
+// A clip's row for a content edge of M steps: the generator's steps
+// generated again, and any other cel past the end held on the last step.
+export function clipRow(entry, M) {
+  const g = CLIP_MODES.includes(entry.generator?.mode) ? entry.generator : null;
+  return entry.cels.map((cel, s) => g && s >= g.from && s <= g.to ? generatedCel(g, s, M) : cel === null ? null : Math.min(cel, M - 1));
+}
+
+// The changes that make the clips playing `edge` follow its new length of
+// M steps, one per parent edge.
+function clipFollowers(doc, edge, M) {
+  const byEdge = new Map();
+  for (const {edge: other, entry} of clipEntries(doc, edge.id)) {
+    if (!byEdge.has(other)) byEdge.set(other, new Map());
+    byEdge.get(other).set(entry.layer, clipRow(entry, M));
+  }
+  return [...byEdge].map(([other, cels]) => ({edge: other, steps: other.steps, cels, keys: null, tracks: null}));
 }
 
 // As the clip dialog labels edges (6.6), with the subgraph's name in front.

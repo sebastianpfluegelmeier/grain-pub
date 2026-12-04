@@ -520,22 +520,21 @@ function contentEntryOf(entry, layer, instance) {
   return out;
 }
 
-// What the editor cannot edit yet (docs/animation-suite.md 6.10): M6 and M7
-// open format 2 documents without subgraphs, clip or live layers and main
-// parameters. The codec reads and writes them all; only opening one for
-// editing is refused. The features in the message's order.
-export const EDIT_REFUSALS = ['subgraphs', 'clip layers', 'live layers', 'parameters'];
+// What the editor cannot edit yet (docs/animation-suite.md 6.10): since the
+// first part of M8 it opens subgraphs and clip layers, but not live layers
+// (M9) or parameters. The codec reads and writes them all; only opening one
+// for editing is refused. The features in the message's order.
+export const EDIT_REFUSALS = ['live layers', 'parameters'];
 
 // The message for a document the editor cannot edit yet, naming every
-// feature that stops it, or null.
+// feature that stops it, or null. A live layer or parameters inside a
+// subgraph count too.
 export function editRefusal(doc) {
   if (doc.format === 'vector') return null;
-  const layers = [doc, ...(doc.graphs ?? [])].flatMap(graph => graph.layers ?? []);
+  const graphs = [doc, ...(doc.graphs ?? [])];
   const found = {
-    'subgraphs': (doc.graphs ?? []).length > 0,
-    'clip layers': layers.some(layer => layer.kind === 'clip'),
-    'live layers': layers.some(layer => layer.kind === 'live'),
-    'parameters': (doc.parameters ?? []).length > 0,
+    'live layers': graphs.some(graph => (graph.layers ?? []).some(layer => layer.kind === 'live')),
+    'parameters': graphs.some(graph => (graph.parameters ?? []).length > 0),
   };
   const features = EDIT_REFUSALS.filter(feature => found[feature]);
   return features.length ? `This animation uses ${listOf(features)}, which this editor cannot edit yet.` : null;
