@@ -1581,24 +1581,27 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     g.preview = {key, surface: shown};
     return shown;
   }
-  // The end of a Move layer drag. A tap on the crosshair, twice within
-  // PIVOT_DOUBLE_TAP_MS, centres the pivot on the drawing's opaque bounds.
-  let pivotTap = 0, clipTap = 0;
-  function commitLayer(g) {
+  // The end of a Move layer drag, released at `time` (the release event's
+  // timeStamp). A tap on the crosshair, twice within PIVOT_DOUBLE_TAP_MS,
+  // centres the pivot on the drawing's opaque bounds. The taps are timed by
+  // their events, not by when they are handled, so a stage still drawing
+  // after the first tap does not make a quick second one too late.
+  let pivotTap = -Infinity, clipTap = -Infinity;
+  function commitLayer(g, time = performance.now()) {
     clearTimeout(holdTimer);
     const s = g.state;
     try {
       let edit = layerEdit(g);
       // A double-tap on a clip, off its crosshair, enters it (6.6).
       if (!edit && !g.onCross && s.kind === 'clip') {
-        if (Date.now() - clipTap > PIVOT_DOUBLE_TAP_MS) { clipTap = Date.now();return; }
-        clipTap = 0;
+        if (time - clipTap > PIVOT_DOUBLE_TAP_MS) { clipTap = time;return; }
+        clipTap = -Infinity;
         session.enterClip?.(s.layer);
         return;
       }
       if (!edit && g.onCross) {
-        if (Date.now() - pivotTap > PIVOT_DOUBLE_TAP_MS) { pivotTap = Date.now();return; }
-        pivotTap = 0;
+        if (time - pivotTap > PIVOT_DOUBLE_TAP_MS) { pivotTap = time;return; }
+        pivotTap = -Infinity;
         const centre = opaqueCentre(doc(), s.edge, s.layer, s.step);
         if (!centre) { message('This cel is empty: there is nothing to centre the pivot on.');return; }
         edit = moveLayerPivot(doc(), s.graphId, s.layer, centre);
@@ -1993,7 +1996,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     } else if (g.type === 'lasso') applySelection(lassoMask(doc().width, doc().height, g.points), g.mode);
     else if (g.type === 'corner') addCorner(g.point, g.mode, g.pointerType);
     else if (g.type === 'handle') endHandleDrag(g);
-    else if (g.type === 'layer') commitLayer(g);
+    else if (g.type === 'layer') commitLayer(g, Number.isFinite(event.timeStamp) ? event.timeStamp : undefined);
     else if (g.type === 'pick' && tool().kind === 'pick') setTool(previousTool);
     requestDraw();renderOptions();
   }
@@ -2383,7 +2386,9 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   }
   // Lift to layer (7.3): the selected pixels of the drawing go into a new
   // layer directly above, parented to this one, as one undo step, and the
-  // new layer becomes active.
+  // new layer becomes active. The selection goes: what it held now moves
+  // as a layer, and left in place it would keep painting on the new layer
+  // inside its outline.
   function liftSelection() {
     settleFloat();
     const f = session.frame, mask = currentMask();
@@ -2394,6 +2399,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       const result = session.edit(edit.change, edit);
       if (result === undefined) return false;
       paintVersion++;
+      setMask(null);
       session.selectLayer(result.layer);
       const graph = graphOfEdge(doc(), f.edge), others = edit.places ? `; the drawing changed at its ${edit.places} other place${edit.places === 1 ? '' : 's'} too` : '';
       message(`Lifted into ${layerLabel(graph, layerById(graph, result.layer))}${others}.`);

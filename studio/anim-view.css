@@ -467,7 +467,7 @@ label.anim-property { flex-direction: row; color: var(--text); }
 .anim-layer-rename input { flex: 1 1 auto; min-width: 0; width: 160px; padding: 4px 2px; font-size: 12px; text-transform: none; }
 .anim-layer-items { display: grid; grid-template-columns: repeat(2, auto); margin: 0 -12px; }
 .anim-layer-items .anim-layer-rename { display: flex; grid-column: 1 / -1; padding: 4px 12px; }
-.anim-layer-rename select { flex: 1 1 auto; min-width: 0; padding: 4px 16px 4px 4px; font-size: 12px; text-transform: none; }
+.anim-layer-rename select { flex: 1 1 auto; min-width: 0; padding: 4px 24px 4px 4px; font-size: 12px; text-transform: none; }
 .anim-choice .ui-icon { flex: none; }
 .anim-layer-tools { display: inline-flex; align-items: center; gap: 0 4px; }
 .anim-light-choices { align-items: center; }
@@ -524,7 +524,7 @@ label.anim-property { flex-direction: row; color: var(--text); }
 /* The eye and the lock: an open eye and an open lock stay quiet, a closed one shows. */
 #animation-view .anim-sheet-header :is(.anim-layer-toggle, [data-layer-menu]) { width: 24px; min-width: 24px; height: 26px; padding: 4px; border-bottom: 0; }
 #animation-view .anim-sheet-header .anim-layer-toggle[aria-pressed="true"] { color: var(--text); }
-.anim-sheet-header select { flex: 1 1 auto; width: 100%; min-width: 0; padding: 2px 16px 2px 8px; font-size: 12px; text-transform: none; }
+.anim-sheet-header select { flex: 1 1 auto; width: 100%; min-width: 0; padding: 2px 24px 2px 8px; font-size: 12px; text-transform: none; }
 .anim-sheet-lane { position: relative; grid-column: 2; border-bottom: 1px dotted var(--line);
   background: repeating-linear-gradient(to right, transparent 0 calc(var(--cell) - 1px), color-mix(in srgb, var(--line) 45%, transparent) calc(var(--cell) - 1px) var(--cell)); }
 /* A run of equal cels is one block; its number is underlined when the

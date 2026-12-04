@@ -619,12 +619,14 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
       <button role="menuitem" data-layer-enter title="Open ${text(child.name)} to draw in it; the breadcrumb above the drawing leads back">Enter ${text(child.name)}</button>`;
   }
   // Insert animation…: the other animations of this kind; one of another
-  // size is listed but refused.
+  // size is listed but refused, with the reason written under the list, as a
+  // touch screen shows no title.
   function insertContent() {
     const choices = session.insertChoices?.() ?? [];
     if (!choices.length) return '<p class="anim-popover-note">No other animation of this kind to insert yet.</p>';
+    const reasons = choices.filter(choice => choice.refused).map(choice => `<p class="anim-popover-note" data-insert-refusal>${text(choice.refused)}.</p>`);
     return `<p class="anim-popover-note">Insert as a clip layer:</p><div class="anim-layer-items" role="group" aria-label="Animations to insert">${choices.map(choice =>
-      `<button role="menuitem" data-insert-animation="${text(choice.key)}" title="${text(choice.refused ?? `Copy ${choice.name} into this animation as a subgraph played by a new clip layer`)}" ${choice.refused ? 'disabled' : ''}>${text(choice.name)}</button>`).join('')}</div>`;
+      `<button role="menuitem" data-insert-animation="${text(choice.key)}" title="${text(choice.refused ?? `Copy ${choice.name} into this animation as a subgraph played by a new clip layer`)}" ${choice.refused ? 'disabled' : ''}>${text(choice.name)}</button>`).join('')}</div>${reasons.join('')}`;
   }
   async function insertChosen(key, from) {
     if (!editable() || !activeEdge()) return;
@@ -709,6 +711,9 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     // A bar popover opens above the whole bar, so that on a wrapped bar it
     // never covers the buttons of the row above its own.
     const x = anchor ? anchor.left : popover.x, y = anchor ? Math.min(anchor.top, bar.getBoundingClientRect().top) : popover.y;
+    // It may take the room above that point, so a long menu (a clip's layer
+    // menu in landscape) shows whole instead of scrolling items out of sight.
+    pop.style.maxHeight = Math.max(120, Math.floor(y - 8)) + 'px';
     pop.style.left = Math.max(0, Math.min(x - part.left, part.width - pop.offsetWidth)) + 'px';
     pop.style.bottom = Math.max(0, part.bottom - y + 4) + 'px';
   }
@@ -722,9 +727,15 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
   // else, so the tap that dismisses a menu never paints, fills or selects.
   // A press outside the readout's field closes it too; one in the bar does
   // that with its click, as the field is wider than the readout and the
-  // buttons after it would move away under the press.
+  // buttons after it would move away under the press. The menu of a select
+  // in the popover (dropdowns.js) opens outside it, so a press there is the
+  // popover's: closing it would remove the select before the choice lands.
+  const inSelectMenu = target => {
+    const menu = target.closest?.('.studio-dropdown');
+    return Boolean(menu) && [...pop.querySelectorAll('select')].some(select => select.getAttribute('aria-controls') === menu.id);
+  };
   const outside = event => {
-    if (popover && !pop.contains(event.target) && !event.target.closest?.(POPOVER_BUTTONS)) {
+    if (popover && !pop.contains(event.target) && !event.target.closest?.(POPOVER_BUTTONS) && !inSelectMenu(event.target)) {
       closePopover();
       if (event.target.closest?.('[data-stage]')) { event.preventDefault();event.stopPropagation(); }
     }
@@ -826,7 +837,12 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     else if (is('[data-layer-guide]')) layerEdit((doc, g) => setLayerGuide(doc, g, id, !layer.guide));
     else if (is('[data-layer-hide]')) layerEdit(doc => setLayerHidden(doc, edge.id, id, !contentOf(edge, id)?.hidden));
     else if (is('[data-layer-duplicate]')) layerEdit((doc, g) => duplicateLayer(doc, g, id, {drawings: button.dataset.layerDuplicate}), {select: true});
-    else if (is('[data-layer-delete]')) layerEdit((doc, g) => deleteLayer(doc, g, id));
+    else if (is('[data-layer-delete]')) {
+      // The row that takes the deleted active row's place stays active: the
+      // one under it, or above it for the bottom row.
+      const active = session.layer === id, next = graph.layers[index === 0 ? 1 : index - 1];
+      if (layerEdit((doc, g) => deleteLayer(doc, g, id)) !== undefined && active && next) session.selectLayer(next.id);
+    }
     else if (is('[data-layer-simplify]')) layerEdit(doc => simplifyKeys(doc, edge.id, id));
     else if (is('[data-layer-bake]')) layerEdit(doc => bakeTransform(doc, edge.id, id));
     else if (is('[data-layer-make-subgraph]')) layerEdit((doc, g) => makeSubgraph(doc, g, subgraphLayers(id)), {select: true});

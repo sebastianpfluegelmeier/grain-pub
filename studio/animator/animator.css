@@ -52,6 +52,8 @@ body.animator :is(button, label, h2, h3, p, span) { -webkit-touch-callout: none;
 
 .animator-main { flex: 1; min-height: 0; height: auto; padding: 0 0 4px; }
 .animator-main #error { left: 0; bottom: 24px; }
+/* Its dismiss button takes a fingertip. */
+@media (pointer: coarse) { .animator-main #error button { min-width: 44px; min-height: 44px; margin: -12px -16px -12px 0; display: flex; align-items: center; justify-content: center; } }
 
 .animator-note { flex-shrink: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 12px 4px; border-top: 1px dotted var(--line); }
 .animator-note p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }

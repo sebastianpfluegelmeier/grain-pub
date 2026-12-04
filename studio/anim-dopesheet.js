@@ -618,7 +618,7 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     else if (gesture.kind === 'header') {
       const g = gesture;
       g.timer = setTimeout(() => { if (gesture === g && !g.mode) { g.held = true;onStop();mark(); } }, TOUCH_HOLD_MS);
-      if (!touch) activate(g.layer);
+      if (!touch) activate(g.layer, {keep: keepsSelection(g)});
     }
     else if (gesture.kind === 'cell') startCell(event);
   }
@@ -727,10 +727,13 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     if (g.mode === 'reorder') { reorder(g.layer, g.gap);return; }
     if (g.mode) { mark();return; }
     if (g.held) { layerMenu(g.layer);return; }
-    if (g.touch) activate(g.layer);
+    if (g.touch) activate(g.layer, {keep: keepsSelection(g)});
     if (g.wasActive && g.onName) layerMenu(g.layer);
     else mark();
   }
+  // A press on the active row's header leaves a selection of several rows
+  // that holds it, so the layer menu it opens can make a subgraph of them.
+  const keepsSelection = g => g.wasActive && bounds().layers.length > 1 && bounds().layers.includes(g.layer);
   // The gap between rows nearest a client point, 0 above the top row.
   function rowGap(event) {
     const s = sheetSizes(), box = sheet.getBoundingClientRect(), y = event.clientY - box.top - s.ruler + sheet.scrollTop;

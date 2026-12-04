@@ -804,6 +804,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
   function changed(reason, extra) {
     editVersion++;dirty = true;
     renderDocument();notify(reason, extra);status();
+    noticeFormat();
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => save(), AUTOSAVE_DELAY);
   }
@@ -819,6 +820,20 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     return true;
   }
 
+  // The notice of 6.10 shows with the first edit in the session that takes a
+  // document opened in format 1 to format 2, which the save after it writes.
+  // Shown with the edit, it moves the editor down as the result of that tap
+  // or drag; shown when the save landed, it moved the tools and the stage
+  // under the next one. An undo back to format 1 closes it.
+  function noticeFormat() {
+    if (!open?.v1) return;
+    const key = keyOf(open);
+    if (noticeKey === key && isV1Representable(open.doc)) { showNotice(null);return; }
+    if (noticed.has(key)) return;
+    const notice = formatNotice(open.doc);
+    if (notice) { noticed.add(key);showNotice(notice, open); }
+  }
+
   // Saving -----------------------------------------------------------------
 
   // Posts the whole file with the last known revision. Only one request runs
@@ -832,9 +847,6 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     if (savePromise) { saveAgain = true; return savePromise; }
     if (!open || !dirty || conflict) return Promise.resolve();
     const target = open, version = editVersion;
-    // The notice of 6.10, on the first save in the session that writes a
-    // document opened in format 1 as format 2.
-    const notice = target.v1 && !noticed.has(keyOf(target)) ? formatNotice(target.doc) : null;
     savePromise = (async () => {
       try {
         const bytes = encodeAnimation(target.doc);
@@ -846,7 +858,6 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
         const item = items.find(entry => keyOf(entry) === keyOf(target));
         if (item) item.revision = result.revision;
         onSaved({folder: target.folder, path: target.path, revision: result.revision});
-        if (notice) { noticed.add(keyOf(target));showNotice(notice, target); }
       } catch (error) {
         if (error.status === 409) conflict = error.message;
         else { saveError = error; onError(error); }

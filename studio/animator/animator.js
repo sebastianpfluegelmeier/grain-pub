@@ -80,6 +80,9 @@ export async function createAnimator({root, backend, storage = globalThis.localS
     $('#error').hidden = false;
   }
   $('[data-dismiss-error]').onclick = () => { $('#error').hidden = true; };
+  // The banner sits over the dope sheet's lowest rows, so a press anywhere
+  // else puts it away and goes on to what it pressed; it never blocks a tap.
+  root.addEventListener('pointerdown', event => { if (!$('#error').contains(event.target)) $('#error').hidden = true; }, true);
   function showStatus({dirty, saving, error}) {
     const status = $('#save-status'), state = error ? 'error' : dirty || saving ? 'saving' : 'saved';
     const label = error ? `Not saved: ${error}` : state === 'saving' ? 'Saving' : 'Saved in this browser';
