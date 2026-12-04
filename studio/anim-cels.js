@@ -11,8 +11,9 @@
 // order of Use drawing…); repeatSource(mode, M, i) is Repeat's g(i).
 //
 // Edits (newDrawingAt, useDrawing, makeUnique, linkToPrevious, holdBy,
-// splitHold, insertSteps, deleteSteps, moveSteps, pasteCels, repeatBlock,
-// retimeSteps, reverseSteps, changeDrawingRate) leave the document alone and return
+// splitHold, insertSteps, deleteSteps, moveSteps, moveCels, clearCels,
+// pasteCels, repeatBlock, retimeSteps, reverseSteps, changeDrawingRate, and
+// the layer edits of M6 at the end) leave the document alone and return
 // {label, edges, frames, change}. Record one with session.edit(e.change, e)
 // or recordEdit(history, doc, e.change, e): `edges` scopes the undo entry
 // (null for an edit of every edge) and `frames` lists the drawings it adds.
@@ -22,18 +23,22 @@
 // edit is made and when it is applied. copyCels returns a clip for pasteCels.
 //
 // Keys (M7) and clips (M8): an edit is planned as changes of edges, each
-// with new cels per layer and a map of key times, and its undo scope is the
-// edges its plan changes. Edits that insert or delete steps move keys
-// already, and of keys that land on one step the earlier stays. Retime,
-// reverse and the rate change refuse keys: M7 adds their key maps, and
-// Reverse also needs each key's curve reversed (reverseCurve), which a map
+// with new cels per layer and how keys move, and its undo scope is the
+// edges its plan changes. Edits that insert or delete steps move keys by a
+// map of times, and of keys that land on one step the earlier stays.
+// Retime, Reverse, Repeat with Include keys and the rate change edit whole
+// tracks with anim-track.js, which pins ranges and reverses curves, as a map
 // of times cannot do. Edits that move steps refuse an edge a clip shows: M8
 // adds the clip cels of the parent edges to the plan as changes of their
 // own edges (`also`), which widens the scope with them.
 
-import {MAX_FRAMES, MAX_PIXEL_BYTES, MAX_EDGE_FRAMES, poolOrder, isV1Representable, v1MetadataFits} from './anim-format.js';
-import {MAX_FPS, allGraphs, graphIdOf, graphOfEdge, edgeById, layerById, defaultLayerId, contentOf, celsOf, nodeById,
-  nodeLabel, isLoop, isVectorDocument, newFrameId, blankFrame, framePixels} from './anim-model.js';
+import {MAX_FRAMES, MAX_PIXEL_BYTES, MAX_EDGE_FRAMES, poolOrder, validNodeName, drawingLayer, checkLimits, metadataFault} from './anim-format.js';
+import {MAX_COORDINATE} from './anim-layers.js';
+import {MAX_FPS, allGraphs, graphIdOf, graphById, graphOfEdge, edgeById, layerById, layerLabel, defaultLayerId, contentOf, celsOf, nodeById,
+  nodeLabel, isLoop, isVectorDocument, newFrameId, blankFrame, framePixels, poolSize} from './anim-model.js';
+
+// The key edits of Retime, Reverse, Repeat and the rate change (M7).
+import {reverseKeys, retimeKeys, repeatKeys, shiftKeys} from './anim-track.js';
 
 export const REPEAT_MODES = ['loop', 'ping-pong'];
 // Change drawings per second, keep timing: ×2, ×3, ÷2 and ÷3.
@@ -41,7 +46,6 @@ export const RATE_FACTORS = [2, 3, 1 / 2, 1 / 3];
 
 const fail = message => { throw new Error(message); };
 const range = (from, to) => Array.from({length: Math.max(0, to - from)}, (_, index) => from + index);
-const hasKeys = entry => Object.keys(entry.tracks ?? {}).length > 0;
 
 // Runs ----------------------------------------------------------------------------
 
@@ -165,9 +169,10 @@ export function drawingChoices(doc, edgeId, {layer} = {}) {
 //
 // A plan holds `changes`, one per edge it changes: the edge, its new step
 // count, the new cels of the layers it changes (`cels`, layer id → array)
-// and how keys move (`keys`, t → new t or null to drop them; null leaves
-// keys alone). It also holds the drawings the edit adds (`add`, [id,
-// pixels]) and the result. Planning reads the document and never changes
+// and how keys move (`keys`, t → new t or null to drop them, or `tracks`,
+// (track, property, entry) → the new track; null leaves keys alone). It
+// also holds the drawings the edit adds (`add`, [id, pixels]) and the
+// result. Planning reads the document and never changes
 // it, so an edit is planned once when it is made, to refuse early, list its
 // frames and scope it to the edges it changes, and again when it is applied.
 
@@ -178,28 +183,30 @@ function edgeEdit(doc, label, edgeId, plan) {
 
 // The plan of an edit of `edge`, with `also` the changes it makes to other
 // edges, each {edge, steps, cels, keys} with the same defaults.
-function planned(doc, edge, {steps = edge.steps, cels = new Map(), keys = null, also = [], add = [], result}) {
-  const changes = [{edge, steps, cels, keys}, ...also.map(change => ({steps: change.edge.steps, cels: new Map(), keys: null, ...change}))];
+function planned(doc, edge, {steps = edge.steps, cels = new Map(), keys = null, tracks = null, also = [], add = [], result}) {
+  const changes = [{edge, steps, cels, keys, tracks}, ...also.map(change => ({steps: change.edge.steps, cels: new Map(), keys: null, tracks: null, ...change}))];
   for (const change of changes) if (change.steps > MAX_EDGE_FRAMES) fail(`An edge can have at most ${MAX_EDGE_FRAMES} steps`);
   if (changes.some(change => change.cels.size)) {
     checkPool(doc, changes);
-    if (tooLarge(doc, changes)) fail('The file would exceed 1 MiB of metadata, the most a saved animation holds');
+    const fault = metadataAfter(doc, changes);
+    if (fault) fail(fault);
   }
   return {changes, add, result};
 }
 
-// Whether a format 1 document would need more metadata than a file holds
-// (1 MiB) after the changes, at `fps`. Every edit result of a format 1
-// document must still encode.
-function tooLarge(doc, changes, fps = doc.fps) {
-  if (!isV1Representable(doc)) return false;
+// The metadata limit (metadataFault: 1 MiB when format 1 holds the result,
+// else 8 MiB) after the changes, at `fps`, or null: every edit result must
+// still encode. The changed edges are worked out on copies, keys included.
+function metadataAfter(doc, changes, fps = doc.fps) {
   const byEdge = new Map(changes.map(change => [change.edge, change]));
-  const edges = doc.edges.map(edge => {
+  const after = edge => {
     const change = byEdge.get(edge);
     if (!change) return edge;
-    return {...edge, steps: change.steps, content: edge.content.map(entry => change.cels.has(entry.layer) ? {...entry, cels: change.cels.get(entry.layer)} : entry)};
-  });
-  return !v1MetadataFits({...doc, fps, edges});
+    const copy = {...edge, content: edge.content.map(entry => ({...entry, tracks: {...entry.tracks}}))};
+    applyChange(copy, change);
+    return copy;
+  };
+  return metadataFault({...doc, fps, edges: doc.edges.map(after), graphs: (doc.graphs ?? []).map(graph => ({...graph, edges: graph.edges.map(after)}))});
 }
 
 // The pool after the edit: every graph's drawing cels, with the planned
@@ -221,17 +228,32 @@ function checkPool(doc, changes) {
 
 function applyPlan(doc, {changes, add, result}) {
   for (const [id, data] of add) doc.pixels.set(id, data);
-  for (const {edge, steps, cels, keys} of changes) {
-    for (const [layer, list] of cels) {
-      // A layer without content shows nothing, so an empty row needs no entry.
-      const entry = contentOf(edge, layer, list.some(id => id !== null));
-      if (entry) entry.cels = list;
-    }
-    if (keys) for (const entry of edge.content) moveKeys(entry, keys);
-    edge.steps = steps;
-  }
+  for (const change of changes) applyChange(change.edge, change);
   return result;
 }
+
+function applyChange(edge, {steps, cels, keys, tracks}) {
+  for (const [layer, list] of cels) {
+    // A layer without content shows nothing, so an empty row needs no entry.
+    const entry = contentOf(edge, layer, list.some(id => id !== null));
+    if (entry) entry.cels = list;
+  }
+  if (keys) for (const entry of edge.content) moveKeys(entry, keys);
+  if (tracks) for (const entry of edge.content) retrack(entry, tracks);
+  edge.steps = steps;
+}
+
+// Replaces every track of a content entry by `tracks(track, property,
+// entry)`. A track left without keys is removed.
+function retrack(entry, tracks) {
+  for (const [property, track] of Object.entries(entry.tracks ?? {})) {
+    const next = tracks(track, property, entry);
+    if (next.length) entry.tracks[property] = next;
+    else delete entry.tracks[property];
+  }
+}
+
+const isState = property => property === 'state';
 
 // Gives every key the step `map(t)`, or drops it when that is null. A move
 // of steps can change the order of keys, so they are sorted again. Of keys
@@ -293,10 +315,6 @@ function checkStepsMayMove(doc, edge) {
       }
     }
   }
-}
-
-function checkNoKeys(edge, what) {
-  if (edge.content.some(hasKeys)) fail(`${what} cannot move motion keys yet`);
 }
 
 // As the clip dialog labels edges (6.6), with the subgraph's name in front.
@@ -365,14 +383,22 @@ export function linkToPrevious(doc, edgeId, step, {layer} = {}) {
 // Lengthens (k > 0) or shortens (k < 0) the run at the step by k steps, with
 // Ripple (6.2): new steps go in after the run, where the other layers hold
 // the cel they show at its end, and shortening removes the run's last steps
-// from every layer. Later keys move along; keys on removed steps go.
-export function holdBy(doc, edgeId, step, k, {layer} = {}) {
+// from every layer. Later keys move along; keys on removed steps go. With
+// `ripple` false the edge keeps its steps: lengthening overwrites the next
+// k cels of the row and shortening empties the run's last k cels.
+export function holdBy(doc, edgeId, step, k, {layer, ripple = true} = {}) {
   return edgeEdit(doc, 'Hold', edgeId, d => {
     const at = celAt(d, edgeId, step, layer), run = runAround(at.cels, step);
     if (!Number.isInteger(k)) fail('A hold changes by whole steps');
     const result = {start: run.start, end: run.end + k, id: run.id};
     if (k === 0) return planned(d, at.edge, {result});
     if (run.end - run.start + 1 + k < 1) fail('A hold keeps at least one step');
+    if (!ripple) {
+      const room = at.edge.steps - 1 - run.end;
+      if (k > room) fail(room ? `Without Ripple this hold can grow by at most ${room} ${room === 1 ? 'step' : 'steps'}` : 'This hold ends the edge, so without Ripple it cannot grow');
+      const cels = k > 0 ? fill(at.cels, run.end + 1, run.end + k, run.id) : fill(at.cels, run.end + k + 1, run.end, null);
+      return planned(d, at.edge, {cels: new Map([[at.layer, cels]]), result});
+    }
     checkStepsMayMove(d, at.edge);
     return planned(d, at.edge, {...(k > 0 ? insertion(at.edge, run.end + 1, k) : deletion(at.edge, run.end + k + 1, run.end)), result});
   });
@@ -434,6 +460,42 @@ export function moveSteps(doc, edgeId, from, to, at) {
   });
 }
 
+// Moves the cels of steps `from` to `to` on each of `layers` so that the
+// first lands at step `at` of the same rows: picked-up cels moving with
+// Ripple off (6.2). The steps stay, so keys stay; the cels the block lands
+// on are overwritten and those it leaves are emptied.
+export function moveCels(doc, edgeId, from, to, at, options = {}) {
+  return edgeEdit(doc, 'Move cels', edgeId, d => {
+    const edge = pixelEdge(d, edgeId), layers = drawingRows(d, edge, options);
+    checkRange(edge, from, to);
+    const count = to - from + 1;
+    if (!Number.isInteger(at) || at < 0 || at + count > edge.steps) fail(`The cels go in at steps 1 to ${edge.steps - count + 1} of edge ${edge.id}`);
+    if (at === from) fail('The cels are there already');
+    const cels = new Map(layers.map(layer => {
+      const list = celsOf(edge, layer), next = fill(list, from, to, null);
+      next.splice(at, count, ...list.slice(from, to + 1));
+      return [layer, next];
+    }));
+    return planned(d, edge, {cels, result: {start: at, end: at + count - 1}});
+  });
+}
+
+// Empties steps `from` to `to` on each of `layers` (Clear, M6). The steps
+// stay, so the other layers and the keys are left alone.
+export function clearCels(doc, edgeId, from, to, options = {}) {
+  return edgeEdit(doc, 'Clear', edgeId, d => {
+    const edge = pixelEdge(d, edgeId), layers = drawingRows(d, edge, options);
+    checkRange(edge, from, to);
+    const cels = new Map();
+    for (const layer of layers) {
+      const list = celsOf(edge, layer);
+      if (list.slice(from, to + 1).some(id => id !== null)) cels.set(layer, fill(list, from, to, null));
+    }
+    if (!cels.size) fail('These cels are empty already');
+    return planned(d, edge, {cels, result: {start: from, end: to, id: null}});
+  });
+}
+
 // Each document gets a token, so a paste knows whether a clip came from the
 // same document without the clip holding on to it.
 const tokens = new WeakMap();
@@ -469,12 +531,11 @@ export function pasteCels(doc, edgeId, index, clip, options = {}) {
     if (!count || clip.rows.some(row => row.length !== count)) fail('No cels have been copied');
     const layers = drawingRows(d, edge, options);
     if (layers.length !== clip.rows.length) fail(`The copied cels fill ${clip.rows.length} layers; choose as many to paste them on`);
-    // Clear (M6) brings empty cels; until then nothing creates one.
-    if (clip.rows.some(row => row.includes(null))) fail('Empty cels cannot be pasted yet');
     checkStepsMayMove(d, edge);
-    const same = clip.document === tokenOf(d), ids = new Map(), add = [];
+    const same = clip.document === tokenOf(d), ids = new Map([[null, null]]), add = [];
     let next = newFrameId(d);
     for (const id of new Set(clip.rows.flat())) {
+      if (id === null) continue;
       if (same && d.pixels.has(id)) { ids.set(id, id);continue; }
       if (clip.format !== d.format || clip.width !== d.width || clip.height !== d.height) {
         fail(`The copied cels are ${clip.width} × ${clip.height} ${clip.format}, this animation is ${d.width} × ${d.height} ${d.format}`);
@@ -504,12 +565,16 @@ export function repeatSource(mode, M, i) {
 
 // Repeats the block of steps `from` to `to` over the steps after it up to
 // `until` (default the last step) on each of `layers`, as Loop or Ping-pong.
-// Steps do not move, so keys stay where they are.
-export function repeatBlock(doc, edgeId, from, to, {mode = 'loop', until, ...options} = {}) {
+// Steps do not move, so keys stay where they are; with `keys` (Include
+// keys, Loop only) the motion of those layers repeats too: their keys of
+// the block are copied into each repetition, replacing the keys there
+// (repeatKeys).
+export function repeatBlock(doc, edgeId, from, to, {mode = 'loop', until, keys = false, ...options} = {}) {
   return edgeEdit(doc, 'Repeat', edgeId, d => {
     const edge = pixelEdge(d, edgeId), layers = drawingRows(d, edge, options);
     checkRange(edge, from, to);
     if (!REPEAT_MODES.includes(mode)) fail('Repeat as Loop or Ping-pong');
+    if (keys && mode !== 'loop') fail('Include keys repeats the motion of a Loop only');
     const last = checkStep(edge, until ?? edge.steps - 1);
     if (last <= to) fail('Repeat needs steps after the block to fill');
     const cels = new Map();
@@ -518,7 +583,9 @@ export function repeatBlock(doc, edgeId, from, to, {mode = 'loop', until, ...opt
       for (let i = 0; to + 1 + i <= last; i++) list[to + 1 + i] = block[repeatSource(mode, block.length, i)];
       cels.set(layer, list);
     }
-    return planned(d, edge, {cels, result: {start: from, end: last}});
+    const rows = new Set(layers), steps = edge.steps;
+    const tracks = keys ? (track, property, entry) => rows.has(entry.layer) ? repeatKeys(track, from, to, last, steps, isState(property)) : track : null;
+    return planned(d, edge, {cels, tracks, result: {start: from, end: last}});
   });
 }
 
@@ -526,30 +593,34 @@ export function repeatBlock(doc, edgeId, from, to, {mode = 'loop', until, ...opt
 
 // Retime ×2 (factor 2) shows each step from `from` to `to` twice and moves
 // the later steps along; ×½ (factor 1/2) keeps from, from + 2, … up to `to`.
+// Keys follow (retimeKeys): ×2 sends them to from + 2(t − from), ×½ to
+// from + floor((t − from)/2), and later keys move along.
 export function retimeSteps(doc, edgeId, from, to, factor) {
   return edgeEdit(doc, 'Retime', edgeId, d => {
     const edge = pixelEdge(d, edgeId);
     checkRange(edge, from, to);
     if (factor !== 2 && factor !== 1 / 2) fail('Retime doubles or halves the steps');
     if (factor !== 2 && from === to) fail('Halving needs at least two steps');
-    checkNoKeys(edge, 'Retime');
     checkStepsMayMove(d, edge);
     const inner = range(from, to + 1).flatMap(step => factor === 2 ? [step, step] : (step - from) % 2 ? [] : [step]);
-    const sources = [...range(0, from), ...inner, ...range(to + 1, edge.steps)];
-    return planned(d, edge, {steps: sources.length, cels: remapped(edge, sources), result: {start: from, end: from + inner.length - 1}});
+    const sources = [...range(0, from), ...inner, ...range(to + 1, edge.steps)], steps = edge.steps;
+    return planned(d, edge, {steps: sources.length, cels: remapped(edge, sources),
+      tracks: (track, property) => retimeKeys(track, from, to, factor, steps, isState(property)),
+      result: {start: from, end: from + inner.length - 1}});
   });
 }
 
-// Plays steps `from` to `to` backwards on every layer.
+// Plays steps `from` to `to` backwards on every layer, motion included:
+// keys go to from + to − t with their curves reversed (reverseKeys).
 export function reverseSteps(doc, edgeId, from, to) {
   return edgeEdit(doc, 'Reverse', edgeId, d => {
     const edge = pixelEdge(d, edgeId);
     checkRange(edge, from, to);
     if (from === to) fail('Reverse needs at least two steps');
-    checkNoKeys(edge, 'Reverse');
     checkStepsMayMove(d, edge);
-    const sources = [...range(0, from), ...range(from, to + 1).reverse(), ...range(to + 1, edge.steps)];
-    return planned(d, edge, {cels: remapped(edge, sources), result: {start: from, end: to}});
+    const sources = [...range(0, from), ...range(from, to + 1).reverse(), ...range(to + 1, edge.steps)], steps = edge.steps;
+    return planned(d, edge, {cels: remapped(edge, sources),
+      tracks: (track, property) => reverseKeys(track, from, to, steps, isState(property)), result: {start: from, end: to}});
   });
 }
 
@@ -557,9 +628,10 @@ export function reverseSteps(doc, edgeId, from, to) {
 
 // Multiplies (factor 2 or 3) or divides (1/2 or 1/3) the drawings per second
 // and every edge's steps of every graph, so each step lasts as long as
-// before: ×k shows every cel k times, ÷k keeps every k-th step. ÷k needs
-// every step count and every change of cel to fall on a multiple of k, and
-// the refusal names the first edge where one does not. Unscoped, as it
+// before: ×k shows every cel k times and puts every key at t × k, so motion
+// gets finer; ÷k keeps every k-th step and puts keys at t / k. ÷k needs
+// every key time, step count and change of cel to fall on a multiple of k,
+// and the refusal names the first edge where one does not. Unscoped, as it
 // changes every edge.
 export function changeDrawingRate(doc, factor) {
   ratePlan(doc, factor);
@@ -578,7 +650,10 @@ function ratePlan(doc, factor) {
   for (const graph of allGraphs(doc)) {
     for (const edge of graph.edges) {
       const label = () => edgeLabel(doc, edge);
-      if (edge.content.some(hasKeys)) refuse(`edge ${label()} has motion keys, which cannot be retimed yet`);
+      if (!up) {
+        const key = edge.content.flatMap(entry => Object.values(entry.tracks ?? {}).flat()).filter(each => each.t % k).sort((a, b) => a.t - b.t)[0];
+        if (key) refuse(`on edge ${label()} a key is at step ${key.t + 1}`);
+      }
       if (up && edge.steps * k > MAX_EDGE_FRAMES) refuse(`edge ${label()} would have ${edge.steps * k} steps, more than ${MAX_EDGE_FRAMES}`);
       if (!up && edge.steps % k) refuse(`edge ${label()} has ${edge.steps} steps`);
       if (!up) {
@@ -594,16 +669,315 @@ function ratePlan(doc, factor) {
   if (up) {
     const changes = edges.map(({edge, sources}) => ({edge, steps: sources.length,
       cels: new Map(edge.content.filter(entry => Array.isArray(entry.cels)).map(entry => [entry.layer, sources.map(step => entry.cels[step])]))}));
-    if (tooLarge(doc, changes, fps)) refuse('the file would exceed 1 MiB of metadata, the most a saved animation holds');
+    const fault = metadataAfter(doc, changes, fps);
+    if (fault) refuse(fault[0].toLowerCase() + fault.slice(1));
   }
-  return {fps, edges};
+  return {fps, edges, time: up ? t => t * k : t => t / k};
 }
 
-function applyRate(doc, {fps, edges}) {
+function applyRate(doc, {fps, edges, time}) {
   doc.fps = fps;
   for (const {edge, sources} of edges) {
     for (const entry of edge.content) if (Array.isArray(entry.cels)) entry.cels = sources.map(step => entry.cels[step]);
+    for (const entry of edge.content) retrack(entry, track => shiftKeys(track, time));
     edge.steps = sources.length;
   }
   return {fps};
+}
+
+// Layers (6.2, M6) -------------------------------------------------------------------
+//
+// Layer edits name the graph by id (0 is the main graph) and its layers by
+// id, and return {label, edges, frames, change} like the cel edits. Their
+// undo scope is the edges whose content they change: none for adding,
+// renaming, moving a layer or making it a guide, the edges with content for
+// the layer when duplicating or deleting it, and the one edge of Hide on
+// this edge. Each refuses up front what 3.6, 3.9 and 3.10 forbid, naming
+// the limit or the layers in the way. A graph keeps a drawing layer that is
+// not a guide: the stage paints on it when nothing else is chosen, and a
+// new edge shows its first drawing there.
+
+// An edit planned on the document it gets: plan(d) checks it and returns
+// {edges, frames, status, apply, …}, where apply() changes d and returns the
+// result; further fields (Lift's places and copies) go on the edit. The
+// layer edits and the motion edits of anim-motion.js share it. A plan
+// refuses up front what its edit can break; when the edit is applied the
+// whole result is checked against the limits of 3.10 too (checkLimits), so
+// a recorded document always encodes: recordEdit rolls back a change that
+// throws.
+export function documentEdit(doc, label, plan) {
+  const {edges, frames = [], status, apply, ...report} = plan(doc);
+  const edit = {label, edges, frames, ...report, change: d => {
+    const result = plan(d).apply();
+    checkLimits(d);
+    return result;
+  }};
+  if (status) edit.status = status;
+  return edit;
+}
+
+function layerGraph(doc, graphId) {
+  if (isVectorDocument(doc)) fail('A vector animation has no layers; its shapes are drawn in order');
+  return graphById(doc, graphId) ?? fail(`Graph ${graphId} does not exist`);
+}
+
+const needLayer = (graph, id) => layerById(graph, id) ?? fail(`Layer ${id} does not exist`);
+
+function checkLayerName(name) {
+  if (typeof name !== 'string' || !validNodeName(name)) fail('Layer names use up to 64 letters, digits, spaces, _ or -, without a leading or trailing space');
+  return name;
+}
+
+const MAX_LAYER_ID = 65535;
+
+// Layer ids are unique in their graph and, like state ids, never reused, so
+// a live layer added later never takes over the child of a deleted one (S11).
+function layerIdFor(graph) {
+  const id = Math.max(graph.nextLayerId ?? 0, ...graph.layers.map(layer => layer.id + 1));
+  if (id > MAX_LAYER_ID) fail('This graph has used all 65536 layer ids; duplicate the file to start numbering again');
+  return id;
+}
+
+// Checks the document with `layer` put in at `index` of the graph's layers
+// against the limits of 3.10 (checkLimits): the layer count, the work a
+// frame takes (R5 with the canvas, R6) and the layer's rest values.
+function withLayer(doc, graph, layer, index) {
+  const layers = [...graph.layers.slice(0, index), layer, ...graph.layers.slice(index)];
+  checkLimits(graph === doc ? {...doc, layers} : {...doc, graphs: doc.graphs.map(other => other === graph ? {...other, layers} : other)});
+}
+
+const listOf = names => names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`;
+const labels = (graph, layers) => listOf(layers.map(layer => layerLabel(graph, layer)));
+const edgesWith = (graph, id) => graph.edges.filter(edge => contentOf(edge, id)).map(edge => edge.id);
+const isPainted = layer => layer.kind === 'drawing' && !layer.guide;
+// Whether `layer` is the graph's only drawing layer that is not a guide.
+const lastPainted = (graph, layer) => isPainted(layer) && graph.layers.filter(isPainted).length === 1;
+
+// The name of a layer's duplicate: its label with " copy", within 64 characters.
+function copyName(graph, layer) {
+  return layerLabel(graph, layer).slice(0, 59).trimEnd() + ' copy';
+}
+
+// Adds a layer at position `at` of the graph's layers, bottom first
+// (default: on top), and returns {layer, index}. A drawing layer, or a
+// guide with `guide` (a rough layer: shown while drawing, never in the
+// animation), shows nothing on any edge until cels are set. A copy layer
+// (M7) draws layer `source` again under its own transform, tinted with
+// `tint` (Image [r, g, b], Matte [grey], integers 0..255; none in a Field).
+// `pivot`, `parent`, `values` and `assignments` give the new layer those
+// keys of 3.6 at once: Lift to layer and the copy presets of anim-motion.js
+// add their layers here. Clip and live layers come with M8 and M9.
+export function addLayer(doc, {graph: graphId = 0, at, name = '', kind = 'drawing', guide = false, pivot = null, parent = null,
+  values = {}, assignments = [], source, tint = null} = {}) {
+  return documentEdit(doc, kind === 'copy' ? 'Add copy layer' : guide ? 'Add guide layer' : 'Add layer', d => {
+    const graph = layerGraph(d, graphId);
+    if (kind !== 'drawing' && kind !== 'copy') fail('Only drawing and copy layers can be added yet');
+    if (typeof guide !== 'boolean') fail('A layer is a guide or not');
+    if (guide && kind !== 'drawing') fail('Only a drawing layer can be a guide');
+    checkLayerName(name);
+    const index = at ?? graph.layers.length;
+    if (!Number.isInteger(index) || index < 0 || index > graph.layers.length) fail(`A layer goes in at 0 to ${graph.layers.length}`);
+    const id = layerIdFor(graph);
+    const layer = {...drawingLayer(id, name), kind, guide, pivot: checkPivot(pivot), parent: checkParent(graph, kind, parent),
+      values: checkValues(kind, values), assignments: checkAssignments(graph, kind, assignments)};
+    if (kind === 'copy') Object.assign(layer, {source: checkSource(graph, source), tint: checkTint(d, tint)});
+    withLayer(d, graph, layer, index);
+    return {edges: [], apply: () => {
+      graph.layers.splice(index, 0, layer);
+      graph.nextLayerId = id + 1;
+      return {layer: id, index};
+    }};
+  });
+}
+
+// The keys of a new layer (3.6), copied so the document never shares the
+// caller's arrays and objects. The ranges of rest values, and the counts,
+// are checkLimits' (withLayer).
+
+const TRANSFORM = ['x', 'y', 'rotation', 'scale_x', 'scale_y', 'opacity'];
+
+function checkPivot(pivot) {
+  if (pivot === null) return null;
+  if (!Array.isArray(pivot) || pivot.length !== 2 || !pivot.every(value => Number.isFinite(value) && Math.abs(value) <= MAX_COORDINATE)) {
+    fail(`A pivot is two numbers of pixels within ${MAX_COORDINATE} of the canvas origin`);
+  }
+  return pivot.slice();
+}
+
+function checkParent(graph, kind, parent) {
+  if (parent === null) return null;
+  if (kind === 'copy') fail('A copy layer follows its source, so it has no parent');
+  const layer = needLayer(graph, parent);
+  if (layer.kind === 'copy') fail(`${layerLabel(graph, layer)} copies another layer, so it cannot carry layers`);
+  return parent;
+}
+
+// Rest values of the transform properties, the only ones a drawing or a copy layer has (3.8).
+function checkValues(kind, values) {
+  if (values === null || typeof values !== 'object' || Array.isArray(values)) fail('Rest values are a set of properties');
+  const out = {};
+  for (const property of TRANSFORM) {
+    if (!Object.hasOwn(values, property)) continue;
+    if (!Number.isFinite(values[property])) fail(`The rest value of ${property} is a finite number`);
+    out[property] = values[property];
+  }
+  const other = Object.keys(values).find(property => !TRANSFORM.includes(property));
+  if (other !== undefined) fail(`A ${kind} layer has no property ${other}`);
+  return out;
+}
+
+function checkAssignments(graph, kind, assignments) {
+  if (!Array.isArray(assignments)) fail('Parameter assignments are a list');
+  const pairs = new Set();
+  return assignments.map(({property, parameter, factor} = {}) => {
+    if (!TRANSFORM.includes(property)) fail(`A ${kind} layer has no property ${property}`);
+    if (!(graph.parameters ?? []).some(each => each.name === parameter)) fail(`This graph has no parameter ${parameter}`);
+    if (!Number.isFinite(factor)) fail('An assignment\'s factor is a finite number');
+    const pair = `${property} ${parameter}`;
+    if (pairs.has(pair)) fail(`${property} is assigned ${parameter} twice`);
+    pairs.add(pair);
+    return {property, parameter, factor};
+  });
+}
+
+// A copy's source (3.6): a layer of its graph that is not a copy and not a guide.
+function checkSource(graph, id) {
+  const source = needLayer(graph, id), label = layerLabel(graph, source);
+  if (source.kind === 'copy') fail(`${label} is a copy already; copy its source instead`);
+  if (source.guide) fail(`${label} is a guide, which never shows, so it cannot be copied`);
+  return id;
+}
+
+function checkTint(doc, tint) {
+  if (tint === null) return null;
+  if (doc.format === 'field') fail('A Field animation has no colour to tint a copy with');
+  const channels = doc.format === 'image' ? 3 : 1;
+  if (!Array.isArray(tint) || tint.length !== channels || !tint.every(value => Number.isInteger(value) && value >= 0 && value <= 255)) {
+    fail(doc.format === 'image' ? 'A tint is red, green and blue from 0 to 255' : 'A tint is a grey from 0 to 255');
+  }
+  return tint.slice();
+}
+
+export function renameLayer(doc, graphId, layerId, name) {
+  return documentEdit(doc, 'Rename layer', d => {
+    const layer = needLayer(layerGraph(d, graphId), layerId);
+    checkLayerName(name);
+    return {edges: [], apply: () => { layer.name = name;return {layer: layerId}; }};
+  });
+}
+
+// Moves a layer to position `index` of its graph's layers, bottom first:
+// Move up is its position + 1. Order belongs to the rig, so every edge
+// changes with it (1.2).
+export function moveLayer(doc, graphId, layerId, index) {
+  return documentEdit(doc, 'Move layer', d => {
+    const graph = layerGraph(d, graphId), layer = needLayer(graph, layerId), from = graph.layers.indexOf(layer);
+    if (!Number.isInteger(index)) fail('A layer moves by whole places');
+    if (index < 0) fail('This layer is at the bottom already');
+    if (index >= graph.layers.length) fail('This layer is on top already');
+    if (index === from) fail('The layer is there already');
+    return {edges: [], apply: () => {
+      graph.layers.splice(from, 1);
+      graph.layers.splice(index, 0, layer);
+      return {layer: layerId, index};
+    }};
+  });
+}
+
+// Guide (6.2): a guide drawing layer is shown while drawing and never in
+// the animation, so a copy cannot show it (3.6).
+export function setLayerGuide(doc, graphId, layerId, guide) {
+  return documentEdit(doc, guide ? 'Make guide' : 'Make drawing', d => {
+    const graph = layerGraph(d, graphId), layer = needLayer(graph, layerId), label = layerLabel(graph, layer);
+    if (typeof guide !== 'boolean') fail('A layer is a guide or not');
+    if (layer.kind !== 'drawing') fail('Only a drawing layer can be a guide');
+    if (guide && lastPainted(graph, layer)) fail(`${label} is the only drawing layer that is not a guide, and a graph keeps one`);
+    const copies = graph.layers.filter(other => other.kind === 'copy' && other.source === layerId);
+    if (guide && copies.length) fail(`${label} is copied by ${labels(graph, copies)}; a guide never shows, so it cannot be copied`);
+    return {edges: [], apply: () => { layer.guide = guide;return {layer: layerId}; }};
+  });
+}
+
+// Hide on this edge (6.2): saved in the edge's content as `hidden`, unlike
+// the eye, which is view state.
+export function setLayerHidden(doc, edgeId, layerId, hidden) {
+  return documentEdit(doc, hidden ? 'Hide on this edge' : 'Show on this edge', d => {
+    const graph = graphOfEdge(d, edgeId), edge = pixelEdge(d, edgeId), layer = needLayer(graph, layerId);
+    if (typeof hidden !== 'boolean') fail('A layer is hidden on an edge or not');
+    // A clip's entry names the subgraph edge it shows (3.7), chosen in M8's clip dialog.
+    if (hidden && layer.kind === 'clip' && !contentOf(edge, layerId)) fail(`${layerLabel(graph, layer)} shows no clip on this edge, so there is nothing to hide`);
+    return {edges: [edgeId], apply: () => {
+      const entry = contentOf(edge, layerId, hidden && layer.kind);
+      if (entry) entry.hidden = hidden;
+      return {layer: layerId};
+    }};
+  });
+}
+
+// A copy of a layer directly above it, with its rest values, assignments,
+// parent and its content on every edge (cels, keys, hidden). With
+// `drawings: 'share'` the copy shows the same drawings; with 'copy' each
+// drawing the layer shows gets one copy, shared by the copy's cels as the
+// originals are. Layers parented to the original, and copies of it, stay
+// with it.
+export function duplicateLayer(doc, graphId, layerId, {drawings = 'share'} = {}) {
+  return documentEdit(doc, 'Duplicate layer', d => {
+    const graph = layerGraph(d, graphId), layer = needLayer(graph, layerId);
+    if (drawings !== 'share' && drawings !== 'copy') fail('A duplicate shares the drawings or gets copies of them');
+    const id = layerIdFor(graph), index = graph.layers.indexOf(layer) + 1;
+    const copy = {...structuredClone(layer), id, name: copyName(graph, layer)};
+    withLayer(d, graph, copy, index);
+    const edges = edgesWith(graph, layerId), copies = new Map();
+    if (drawings === 'copy' && layer.kind === 'drawing') {
+      let next = newFrameId(d);
+      for (const edgeId of edges) for (const cel of contentOf(edgeById(d, edgeId), layerId).cels) if (cel !== null && !copies.has(cel)) copies.set(cel, next++);
+      const pool = poolSize(d) + copies.size;
+      if (pool > MAX_FRAMES) fail(`An animation can hold at most ${MAX_FRAMES} drawings`);
+      if (pool * framePixels(d) > MAX_PIXEL_BYTES) fail('The drawings of this animation would exceed 32 MiB');
+    }
+    return {edges, frames: [...copies.values()], apply: () => {
+      for (const [from, to] of copies) d.pixels.set(to, copyOf(d, from));
+      graph.layers.splice(index, 0, copy);
+      graph.nextLayerId = id + 1;
+      for (const edgeId of edges) {
+        const edge = edgeById(d, edgeId), entry = contentOf(edge, layerId), clone = {...structuredClone(entry), layer: id};
+        if (copies.size && Array.isArray(clone.cels)) clone.cels = clone.cels.map(cel => cel === null ? null : copies.get(cel));
+        edge.content.splice(edge.content.indexOf(entry) + 1, 0, clone);
+      }
+      return {layer: id, index};
+    }};
+  });
+}
+
+// Deletes a layer and its content on every edge. Refused for the graph's
+// only layer and for its only drawing layer that is not a guide, and while
+// other layers name it as their parent or copy it; the refusal names them.
+// Its drawings stay in `doc.pixels` for undo, as a deleted edge's do; the
+// encoder drops drawings no cel shows.
+export function deleteLayer(doc, graphId, layerId) {
+  return documentEdit(doc, 'Delete layer', d => {
+    const graph = layerGraph(d, graphId), layer = needLayer(graph, layerId), label = layerLabel(graph, layer);
+    if (graph.layers.length === 1) fail(`${label} is the only layer, and a graph keeps at least one`);
+    if (lastPainted(graph, layer)) fail(`${label} is the only drawing layer that is not a guide, and a graph keeps one`);
+    const children = graph.layers.filter(other => other.parent === layerId);
+    if (children.length) fail(`${label} is the parent of ${labels(graph, children)}; give ${children.length > 1 ? 'them' : 'it'} another parent first`);
+    const copies = graph.layers.filter(other => other.kind === 'copy' && other.source === layerId);
+    if (copies.length) fail(`${label} is copied by ${labels(graph, copies)}; delete ${copies.length > 1 ? 'those layers' : 'that layer'} first`);
+    const edges = edgesWith(graph, layerId);
+    if (graph === d) {
+      // Deleting the second layer can bring the file back to format 1, which
+      // holds at most 1 MiB of metadata.
+      const next = {...d, layers: d.layers.filter(other => other !== layer), edges: d.edges.map(edge => ({...edge, content: edge.content.filter(entry => entry.layer !== layerId)}))};
+      const fault = metadataFault(next);
+      if (fault) fail(fault);
+    }
+    return {edges, apply: () => {
+      graph.layers.splice(graph.layers.indexOf(layer), 1);
+      for (const edgeId of edges) {
+        const edge = edgeById(d, edgeId);
+        edge.content.splice(edge.content.findIndex(entry => entry.layer === layerId), 1);
+      }
+      return {layer: layerId};
+    }};
+  });
 }

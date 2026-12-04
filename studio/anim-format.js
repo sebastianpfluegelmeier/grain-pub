@@ -4,12 +4,13 @@
 // src/animgraph.rs; the shared cases in tests/fixtures/animgraph/validation
 // keep the two in step.
 
-import {checkParameters, checkShape, trackNames, sliderRange, MIN_EDGE_LENGTH, MAX_EDGE_LENGTH, MAX_SHAPES} from './anim-vector.js';
-import {validateLayeredMetadata, MAX_LAYERED_METADATA_BYTES} from './anim-layers.js';
+import {checkParameters, checkShape, trackNames, sliderRange, MIN_EDGE_LENGTH, MAX_EDGE_LENGTH, MAX_SHAPES, MAX_PARAMETERS} from './anim-vector.js';
+import {validateLayeredMetadata, MAX_LAYERED_METADATA_BYTES, MAX_LAYERS, MAX_GRAPHS, MAX_GRAPH_DEPTH, MAX_LAYER_VISITS, MAX_PIXEL_VISITS,
+  MAX_MACHINES, MAX_KEYFRAMES, MAX_ASSIGNMENTS, MAX_COORDINATE, MAX_SCALE, MAX_ROTATION_VALUE, PROPERTIES} from './anim-layers.js';
 
 export const MAGIC = 'TGAG';
-// The version this build writes, and format 2 (docs/animation-suite.md 3.1),
-// which it validates but does not open yet.
+// Format 1, and format 2 (docs/animation-suite.md 3.1), which this build
+// writes when a pixel document needs it (3.2).
 export const VERSION = 1;
 export const LAYERED_VERSION = 2;
 export const HEADER_LEN = 20;
@@ -325,12 +326,18 @@ export function docFromV1Metadata(meta, {format = 'image', width = 1, height = 1
 
 const coordinate = value => typeof value === 'number' && Number.isFinite(value) ? value : 0;
 const nodesOf = meta => meta.nodes.map(node => ({id: node.id, name: node.name, x: coordinate(node.x), y: coordinate(node.y)}));
-const nextId = (value, items) => Math.max(Number.isInteger(value) ? value : 0, ...items.map(item => item.id + 1));
+// One above every id in `items`, or the file's own counter when it is
+// higher; never below `least`. A loop, not a spread: a format 2 file holds
+// up to 65 × 1024 edges.
+function nextId(value, items, least = 0) {
+  let next = Number.isInteger(value) && value > least ? value : least;
+  for (const item of items) if (item.id + 1 > next) next = item.id + 1;
+  return next;
+}
 const paletteOf = palette => Array.isArray(palette) ? palette.filter(color => typeof color === 'string') : [];
 
 // Runs every check on a whole file, as parse_file in Rust and validate in
-// animations.py do, and returns its header and parsed metadata. Format 2
-// files pass when valid; only decodeAnimation refuses them.
+// animations.py do, and returns its header and parsed metadata.
 export function readAnimation(input) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
   const header = parseHeader(bytes);
@@ -367,19 +374,18 @@ export function animationInfo(header, meta) {
   return info;
 }
 
-export const LAYERED_REFUSAL = 'This animation uses format 2, which this editor cannot open yet.';
-
-// Decodes a file into the editor document. Frame ids are the pool indices;
-// every pool frame is kept, referenced or not. Image frames are
-// Uint8ClampedArray so they can back an ImageData directly. A pixel file
-// decodes through docFromV1Metadata. A vector file decodes to {format:
+// Decodes a file into the editor document (docs/animation-suite.md 3.13).
+// Frame ids are the pool indices; every pool frame is kept, referenced or
+// not. Image frames are Uint8ClampedArray so they can back an ImageData
+// directly. A format 1 pixel file decodes through docFromV1Metadata, a format
+// 2 file through docFromV2Metadata. A vector file decodes to {format:
 // 'vector', width, height, parameters, nodes, edges with length and shapes,
-// nextNodeId, nextEdgeId, palette, pixels: empty Map}. A valid format 2 file
-// is refused (M4); an invalid one gives its own error first.
+// nextNodeId, nextEdgeId, palette, pixels: empty Map}. Every file is read
+// through readAnimation first, so an invalid one gives its own error.
+// Whether the editor can edit what it decoded is editRefusal's question.
 export function decodeAnimation(input) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
   const {header, meta} = readAnimation(bytes);
-  if (header.version === LAYERED_VERSION) fail(LAYERED_REFUSAL);
   const size = frameBytes(header);
   const Pixels = header.format === 'image' ? Uint8ClampedArray : Uint8Array;
   const pixels = new Map();
@@ -388,6 +394,7 @@ export function decodeAnimation(input) {
     pixels.set(index, new Pixels(bytes.slice(start + index * size, start + (index + 1) * size).buffer));
   }
   const {format, width, height} = header;
+  if (header.version === LAYERED_VERSION) return docFromV2Metadata(meta, {format, width, height, pixels});
   if (format !== 'vector') return docFromV1Metadata(meta, {format, width, height, pixels});
   const nodes = nodesOf(meta);
   const edges = meta.edges.map(edge => ({
@@ -406,6 +413,136 @@ export function decodeAnimation(input) {
     pixels,
   };
 }
+
+// Format 2 (docs/animation-suite.md 3.3 to 3.13) -------------------------------
+
+const isInstance = layer => layer?.kind === 'clip' || layer?.kind === 'live';
+const PARAM = 'param.';
+
+// `names` in the property order of 3.12: the properties of 3.8, then
+// `param.<name>` in the order of the instance graph's `parameters`. Names
+// outside that order follow in their own order, so the validator still sees
+// (and refuses) them.
+function propertyOrder(names, instanceParameters = []) {
+  const order = [...PROPERTIES, ...instanceParameters.map(parameter => PARAM + parameter.name)];
+  const known = order.filter(name => names.includes(name));
+  return [...known, ...names.filter(name => !order.includes(name))];
+}
+
+// A copy of a `values` or `tracks` object in property order, each value
+// copied by `copy`.
+function inPropertyOrder(object, instance, copy) {
+  return Object.fromEntries(propertyOrder(Object.keys(object ?? {}), instance?.parameters).map(name => [name, copy(object[name])]));
+}
+
+// Keyframes as the format writes them: t, v and a curve only when one is
+// set, so a linear key has no `curve` key in the document either.
+const copyKey = ({t, v, curve}) => curve === undefined || curve === null ? {t, v} : {t, v, curve: Array.isArray(curve) ? curve.slice() : curve};
+const copyTrack = track => Array.isArray(track) ? track.map(copyKey) : track;
+
+// A clip's generator (6.6, editor-only): {start, mode, rate, from, to} with
+// a string mode and finite numbers, or null when the file holds anything else.
+function generatorOf(value) {
+  if (!isObject(value) || typeof value.mode !== 'string') return null;
+  if (!['start', 'rate', 'from', 'to'].every(name => Number.isFinite(value[name]))) return null;
+  return {start: value.start, mode: value.mode, rate: value.rate, from: value.from, to: value.to};
+}
+
+// A subgraph's origin (6.6, editor-only): {folder, path, revision, edges:
+// [[src, local]], graphs: [[src, local]]}, or null.
+function originOf(value) {
+  const pairs = list => Array.isArray(list) && list.every(pair => Array.isArray(pair) && pair.length === 2 && pair.every(Number.isInteger));
+  if (!isObject(value) || !['folder', 'path', 'revision'].every(name => typeof value[name] === 'string')) return null;
+  if (!pairs(value.edges) || !pairs(value.graphs)) return null;
+  const copy = list => list.map(pair => pair.slice());
+  return {folder: value.folder, path: value.path, revision: value.revision, edges: copy(value.edges), graphs: copy(value.graphs)};
+}
+
+// The editor document of valid format 2 metadata (3.13). Optional keys take
+// their defaults and editor-only ones are kept only when well formed, so
+// a file the encoder wrote decodes to a document that encodes back to the
+// same bytes. Content stays sparse and in the file's order.
+export function docFromV2Metadata(meta, {format = 'image', width = 1, height = 1, pixels = new Map()} = {}) {
+  const graphs = (meta.graphs ?? []).map(graph => {
+    const body = graphBodyOf(graph, meta.graphs);
+    return {id: graph.id, name: graph.name, parameters: (graph.parameters ?? []).map(copyParameter), ...body,
+      nextNodeId: nextId(graph.next_node_id, body.nodes), nextLayerId: nextId(graph.next_layer_id, body.layers), origin: originOf(graph.origin)};
+  });
+  const main = graphBodyOf(meta, meta.graphs ?? []);
+  const edges = [main, ...graphs].flatMap(graph => graph.edges);
+  return {
+    format, width, height, fps: meta.fps,
+    parameters: (meta.parameters ?? []).map(copyParameter),
+    ...main,
+    graphs,
+    nextNodeId: nextId(meta.next_node_id, main.nodes),
+    nextEdgeId: nextId(meta.next_edge_id, edges),
+    nextLayerId: nextId(meta.next_layer_id, main.layers),
+    nextGraphId: nextId(meta.next_graph_id, graphs, 1),
+    palette: paletteOf(meta.palette),
+    pixels,
+  };
+}
+
+// The layers, nodes and edges of one graph of the file; `subgraphs` are the
+// file's, for the parameter order of instance layers.
+function graphBodyOf(graph, subgraphs = []) {
+  const instanceOf = layer => isInstance(layer) ? subgraphs.find(other => other.id === layer.graph) : null;
+  const layers = graph.layers.map(layer => layerOf(layer, instanceOf(layer)));
+  const byId = new Map(graph.layers.map(layer => [layer.id, layer]));
+  const edges = graph.edges.map(edge => ({
+    id: edge.id, name: edge.name ?? '', from: edge.from, to: edge.to,
+    bidirectional: edge.bidirectional, cancelable: edge.cancelable, steps: edge.steps,
+    content: (edge.content ?? []).map(entry => contentEntryOf(entry, byId.get(entry.layer), instanceOf(byId.get(entry.layer)))),
+  }));
+  return {layers, nodes: nodesOf(graph), edges};
+}
+
+function layerOf(layer, instance) {
+  const out = {
+    id: layer.id, name: layer.name ?? '', kind: layer.kind, guide: layer.guide ?? false,
+    pivot: layer.pivot == null ? null : layer.pivot.slice(), parent: layer.parent ?? null,
+    values: inPropertyOrder(layer.values, instance, value => value),
+    assignments: (layer.assignments ?? []).map(({property, parameter, factor}) => ({property, parameter, factor})),
+  };
+  if (isInstance(layer)) out.graph = layer.graph;
+  if (layer.kind === 'live') Object.assign(out, {urgency: layer.urgency ?? 1, loop: layer.loop ?? true});
+  if (layer.kind === 'copy') Object.assign(out, {source: layer.source, tint: layer.tint == null ? null : layer.tint.slice()});
+  return out;
+}
+
+// The keys of 3.13's Content for the layer's kind.
+function contentEntryOf(entry, layer, instance) {
+  const out = {layer: entry.layer, hidden: entry.hidden ?? false, tracks: inPropertyOrder(entry.tracks, instance, copyTrack)};
+  if (layer.kind === 'drawing' || layer.kind === 'clip') out.cels = entry.cels.slice();
+  if (layer.kind === 'clip') Object.assign(out, {edge: entry.edge, generator: generatorOf(entry.generator)});
+  if (layer.kind === 'live') out.restart = entry.restart ?? false;
+  return out;
+}
+
+// What the editor cannot edit yet (docs/animation-suite.md 6.10): M6 and M7
+// open format 2 documents without subgraphs, clip or live layers and main
+// parameters. The codec reads and writes them all; only opening one for
+// editing is refused. The features in the message's order.
+export const EDIT_REFUSALS = ['subgraphs', 'clip layers', 'live layers', 'parameters'];
+
+// The message for a document the editor cannot edit yet, naming every
+// feature that stops it, or null.
+export function editRefusal(doc) {
+  if (doc.format === 'vector') return null;
+  const layers = [doc, ...(doc.graphs ?? [])].flatMap(graph => graph.layers ?? []);
+  const found = {
+    'subgraphs': (doc.graphs ?? []).length > 0,
+    'clip layers': layers.some(layer => layer.kind === 'clip'),
+    'live layers': layers.some(layer => layer.kind === 'live'),
+    'parameters': (doc.parameters ?? []).length > 0,
+  };
+  const features = EDIT_REFUSALS.filter(feature => found[feature]);
+  return features.length ? `This animation uses ${listOf(features)}, which this editor cannot edit yet.` : null;
+}
+
+// "a", "a and b", "a, b and c".
+const listOf = items => items.length < 2 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`;
 
 // What keeps a pixel document from format 1 (docs/animation-suite.md 3.2),
 // in the order the save notice lists them, with the notice's text.
@@ -465,6 +602,17 @@ export function isV1Representable(doc) {
   return FORMAT_BYTES[doc.format] > 0 && v2Reasons(doc).length === 0;
 }
 
+// The notice of 6.10 for a save that writes `doc` in format 2, naming its
+// reasons in the order of V2_REASONS, or null when it is written in format
+// 1. The editor shows it on the first such save of a document that was
+// format 1 in the session.
+export function formatNotice(doc) {
+  const reasons = v2Reasons(doc).map(code => V2_REASONS[code]);
+  if (!reasons.length || doc.format === 'vector') return null;
+  return `This animation now uses ${listOf(reasons)} and is saved in format 2. Studio and Animator builds from before this update cannot open it. `
+    + 'Undo returns it to format 1, or use Duplicate as flattened for older builds.';
+}
+
 // The drawings of a pixel document in pool order (3.12): graphs (main, then
 // subgraphs in order), their edges in order, the content of their drawing
 // layers in layer order, and cels in step order, each drawing once. Clip
@@ -485,30 +633,43 @@ export function poolOrder(doc) {
 
 // Encodes an editor document. Pool indices follow first use (poolOrder), so
 // a frame id used twice is stored once; unreferenced frames are dropped. A
-// vector document has no frames and keeps `doc.pixels` empty. This build
-// writes format 1 only, so a pixel document must be v1-representable.
+// vector document has no frames and keeps `doc.pixels` empty. A pixel
+// document is written as format 1 exactly when format 1 holds it
+// (isV1Representable, docs/animation-suite.md 3.2), and as format 2
+// otherwise, in the write order of 3.12.
 export function encodeAnimation(doc) {
   const formatByte = FORMAT_BYTES[doc.format] ?? fail(`unknown animation pixel format ${doc.format}`);
   for (const label of ['width', 'height']) {
     if (!integerIn(doc[label], 1, MAX_SIDE)) fail(`animation ${label} ${doc[label]} is outside 1..${MAX_SIDE}`);
   }
   if (doc.format === 'vector') return encodeVector(doc);
-  if (!isV1Representable(doc)) fail('This animation uses layers, which this build cannot save.');
-  const layer = doc.layers[0].id;
-  const framesOf = edge => {
-    const cels = edge.content.find(entry => entry.layer === layer).cels;
-    if (cels.length !== edge.steps) fail(`animation edge ${edge.id} has ${cels.length} cels for ${edge.steps} steps`);
-    return cels;
-  };
   const pool = new Map(poolOrder(doc).map((frame, index) => [frame, index]));
-  const meta = v1Metadata(doc, edge => framesOf(edge).map(frame => pool.get(frame)));
   if (pool.size > MAX_FRAMES) fail(`animation has ${pool.size} frames, more than ${MAX_FRAMES}`);
-  validateMetadata(meta, pool.size);
   const size = frameBytes(doc);
   if (size * pool.size > MAX_PIXEL_BYTES) fail('animation pixels exceed 32 MiB');
-  const metaBytes = metadataBytes(meta);
-  if (metaBytes.length > MAX_METADATA_BYTES) fail('animation metadata exceeds 1 MiB');
-  const out = container(doc, formatByte, pool.size, metaBytes, size * pool.size);
+  let version, metaBytes;
+  if (isV1Representable(doc)) {
+    const layer = doc.layers[0].id;
+    const framesOf = edge => {
+      const entries = edge.content.filter(entry => entry.layer === layer);
+      if (entries.length > 1) fail(`animation edge ${edge.id} has ${entries.length} content entries for one layer`);
+      const cels = entries[0].cels;
+      if (cels.length !== edge.steps) fail(`animation edge ${edge.id} has ${cels.length} cels for ${edge.steps} steps`);
+      return cels;
+    };
+    const meta = v1Metadata(doc, edge => framesOf(edge).map(frame => pool.get(frame)));
+    validateMetadata(meta, pool.size);
+    metaBytes = metadataBytes(meta);
+    if (metaBytes.length > MAX_METADATA_BYTES) fail('animation metadata exceeds 1 MiB');
+    version = VERSION;
+  } else {
+    const meta = layeredMetadata(doc, pool);
+    validateMetadata(meta, pool.size, doc.format, LAYERED_VERSION, doc);
+    metaBytes = metadataBytes(meta);
+    if (metaBytes.length > MAX_LAYERED_METADATA_BYTES) fail(`animation metadata exceeds ${MAX_LAYERED_METADATA_BYTES / (1024 * 1024)} MiB`);
+    version = LAYERED_VERSION;
+  }
+  const out = container(doc, version, formatByte, pool.size, metaBytes, size * pool.size);
   const start = HEADER_LEN + metaBytes.length;
   for (const [frame, index] of pool) {
     const data = doc.pixels.get(frame);
@@ -517,6 +678,295 @@ export function encodeAnimation(doc) {
     out.set(data, start + index * size);
   }
   return out;
+}
+
+// The format 2 metadata of a pixel document (3.3 to 3.9) in the key order
+// of 3.12, with `pool` mapping frame ids to pool indices (default: the
+// document's pool order). Entries equal to no entry are left out, and the
+// editor-only keys are written as decoding reads them (counters at least one
+// above every id, finite node positions, string swatches), so every file
+// written here decodes to a document that writes the same bytes again. Not
+// validated: encodeAnimation does that.
+export function layeredMetadata(doc, pool = new Map(poolOrder(doc).map((frame, index) => [frame, index]))) {
+  const subgraphs = doc.graphs ?? [];
+  const meta = {fps: doc.fps};
+  if (doc.parameters?.length) meta.parameters = doc.parameters.map(copyParameter);
+  Object.assign(meta, graphBodyMetadata(doc, subgraphs, pool));
+  if (subgraphs.length) {
+    meta.graphs = subgraphs.map(graph => {
+      const out = {id: graph.id, name: graph.name};
+      if (graph.parameters?.length) out.parameters = graph.parameters.map(copyParameter);
+      Object.assign(out, graphBodyMetadata(graph, subgraphs, pool),
+        {next_node_id: nextId(graph.nextNodeId, graph.nodes), next_layer_id: nextId(graph.nextLayerId, graph.layers)});
+      const origin = originOf(graph.origin);
+      if (origin) out.origin = origin;
+      return out;
+    });
+  }
+  return Object.assign(meta, {
+    next_node_id: nextId(doc.nextNodeId, doc.nodes),
+    next_edge_id: nextId(doc.nextEdgeId, [doc, ...subgraphs].flatMap(graph => graph.edges)),
+    next_layer_id: nextId(doc.nextLayerId, doc.layers),
+    next_graph_id: nextId(doc.nextGraphId, subgraphs, 1),
+    palette: paletteOf(doc.palette),
+  });
+}
+
+const hasKeys = object => object !== null && typeof object === 'object' && Object.keys(object).length > 0;
+
+function graphBodyMetadata(graph, subgraphs, pool) {
+  const instanceOf = layer => isInstance(layer) ? subgraphs.find(other => other.id === layer.graph) : null;
+  const byId = new Map(graph.layers.map(layer => [layer.id, layer]));
+  const order = new Map(graph.layers.map((layer, index) => [layer.id, index]));
+  // Layer order; an entry for a layer the graph lacks goes last, where the
+  // validator finds it.
+  const rank = entry => order.get(entry.layer) ?? graph.layers.length;
+  return {
+    layers: graph.layers.map(layer => layerMetadata(layer, instanceOf(layer))),
+    nodes: graph.nodes.map(node => ({id: node.id, name: node.name, x: coordinate(node.x), y: coordinate(node.y)})),
+    edges: graph.edges.map(edge => {
+      const out = {id: edge.id};
+      if (edge.name) out.name = edge.name;
+      Object.assign(out, {from: edge.from, to: edge.to, bidirectional: edge.bidirectional, cancelable: edge.cancelable, steps: edge.steps});
+      const entries = (edge.content ?? []).filter(entry => !isNoEntry(entry, byId.get(entry.layer)))
+        .sort((a, b) => rank(a) - rank(b));
+      out.content = entries.map(entry => {
+        const layer = byId.get(entry.layer);
+        return contentMetadata(entry, layer, instanceOf(layer), pool);
+      });
+      return out;
+    }),
+  };
+}
+
+function layerMetadata(layer, instance) {
+  const out = {id: layer.id, name: layer.name ?? '', kind: layer.kind};
+  if (isInstance(layer)) out.graph = layer.graph;
+  if (layer.kind === 'live') {
+    if ((layer.urgency ?? 1) !== 1) out.urgency = layer.urgency;
+    if (layer.loop === false) out.loop = false;
+  }
+  if (layer.kind === 'copy') {
+    out.source = layer.source;
+    if (layer.tint != null) out.tint = Array.isArray(layer.tint) ? layer.tint.slice() : layer.tint;
+  }
+  if (layer.guide === true) out.guide = true;
+  if (layer.pivot != null) out.pivot = Array.isArray(layer.pivot) ? layer.pivot.slice() : layer.pivot;
+  if (layer.parent != null) out.parent = layer.parent;
+  if (hasKeys(layer.values)) out.values = inPropertyOrder(layer.values, instance, value => value);
+  if (layer.assignments?.length) out.assignments = layer.assignments.map(({property, parameter, factor}) => ({property, parameter, factor}));
+  return out;
+}
+
+// An entry that shows what no entry shows (3.12): a drawing or clip entry
+// without a cel, a track or `hidden`, or a live or copy entry without a
+// track, `hidden` or `restart`. An entry of an unknown layer is kept for
+// the validator.
+function isNoEntry(entry, layer) {
+  if (hasKeys(entry.tracks) || entry.hidden === true) return false;
+  switch (layer?.kind) {
+    case 'drawing':
+    case 'clip': return Array.isArray(entry.cels) && entry.cels.every(cel => cel === null);
+    case 'live': return entry.restart !== true;
+    case 'copy': return true;
+    default: return false;
+  }
+}
+
+function contentMetadata(entry, layer, instance, pool) {
+  const out = {layer: entry.layer};
+  const kind = layer?.kind;
+  if (kind === 'clip') out.edge = entry.edge;
+  if (kind === 'drawing') out.cels = Array.isArray(entry.cels) ? entry.cels.map(id => id === null ? null : pool.get(id) ?? id) : entry.cels;
+  else if (kind === 'clip' || (kind === undefined && entry.cels !== undefined)) out.cels = Array.isArray(entry.cels) ? entry.cels.slice() : entry.cels;
+  if (kind === 'live' && entry.restart === true) out.restart = true;
+  if (entry.hidden === true) out.hidden = true;
+  if (hasKeys(entry.tracks)) out.tracks = inPropertyOrder(entry.tracks, instance, copyTrack);
+  const generator = kind === 'clip' ? generatorOf(entry.generator) : null;
+  if (generator) out.generator = generator;
+  return out;
+}
+
+// Limits (docs/animation-suite.md 3.10) ------------------------------------------
+//
+// limitFault(doc) answers, cheaply, whether encodeAnimation would refuse a
+// pixel document for a limit, and names it for the user; checkLimits throws
+// that message. Edits call it on their result before recording it, so a
+// recorded document always stays within the limits a file holds: the 3.10
+// counts and value ranges, the work bounds R3, R5 (with the canvas: cost ×
+// width × height ≤ 2^24) and R6, the pool, and the metadata size. It does not
+// check the other rules of 3.3 to 3.9, which the edits keep by construction
+// and encodeAnimation checks in full.
+
+export const METADATA_LIMIT_MESSAGE = limit => `The file would exceed ${limit / (1024 * 1024)} MiB of metadata, the most a saved animation holds`;
+
+export function checkLimits(doc) {
+  const fault = limitFault(doc);
+  if (fault) fail(fault);
+}
+
+export function limitFault(doc) {
+  if (doc.format === 'vector') return null;
+  return countFault(doc) ?? workFault(doc) ?? poolFault(doc) ?? metadataFault(doc);
+}
+
+const graphLabel = (doc, graph, start = true) => graph === doc ? `${start ? 'T' : 't'}he main graph` : `${start ? 'S' : 's'}ubgraph ${graph.name}`;
+
+// The counts of 3.10 and 3.3 and the rest value ranges of 3.6 and 3.8.
+function countFault(doc) {
+  const subgraphs = doc.graphs ?? [];
+  if (subgraphs.length > MAX_GRAPHS) return `An animation can have at most ${MAX_GRAPHS} subgraphs`;
+  const within = (value, limit) => typeof value !== 'number' || (value >= -limit && value <= limit);
+  const ranges = {x: MAX_COORDINATE, y: MAX_COORDINATE, rotation: MAX_ROTATION_VALUE, scale_x: MAX_SCALE, scale_y: MAX_SCALE};
+  for (const graph of [doc, ...subgraphs]) {
+    const label = graphLabel(doc, graph);
+    if (graph.layers.length > MAX_LAYERS) return `${label} would have ${graph.layers.length} layers; a graph has at most ${MAX_LAYERS}`;
+    if ((graph.parameters ?? []).length > MAX_PARAMETERS) return `A graph can have at most ${MAX_PARAMETERS} parameters`;
+    if (graph.nodes.length > MAX_NODES) return `An animation can have at most ${MAX_NODES} states`;
+    if (graph.edges.length > MAX_EDGES) return `An animation can have at most ${MAX_EDGES} edges`;
+    for (const layer of graph.layers) {
+      if ((layer.assignments ?? []).length > MAX_ASSIGNMENTS) return `A layer can have at most ${MAX_ASSIGNMENTS} parameter assignments`;
+      if (Array.isArray(layer.pivot) && !layer.pivot.every(value => within(value, MAX_COORDINATE))) {
+        return `A pivot stays within ${MAX_COORDINATE} pixels of the canvas origin`;
+      }
+      for (const [property, limit] of Object.entries(ranges)) {
+        if (!within(layer.values?.[property], limit)) return restRangeMessage(property, limit);
+      }
+      const {opacity, rate} = layer.values ?? {};
+      if (typeof opacity === 'number' && !(opacity >= 0 && opacity <= 1)) return 'An opacity stays within 0 and 1';
+      if (typeof rate === 'number' && !(rate >= 0 && rate <= 64)) return 'A rate stays within 0 and 64';
+    }
+    for (const edge of graph.edges) {
+      if (edge.steps > MAX_EDGE_FRAMES) return `An edge can have at most ${MAX_EDGE_FRAMES} steps`;
+      for (const entry of edge.content ?? []) {
+        for (const track of Object.values(entry.tracks ?? {})) {
+          if (Array.isArray(track) && track.length > MAX_KEYFRAMES) return `A track can have at most ${MAX_KEYFRAMES} keys`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function restRangeMessage(property, limit) {
+  if (property === 'rotation') return `A rotation stays within ${limit} degrees either way`;
+  if (property.startsWith('scale')) return `A scale stays within ${limit} either way`;
+  return `A position stays within ${limit} pixels either way`;
+}
+
+// R3, R5 and R6 (3.9) over the subgraphs a graph shows, children first. A
+// copy costs one more than its source, an instance one more than its graph;
+// a reference to a missing layer or graph counts as a drawing, and a cycle
+// of subgraphs (R2) is reported rather than followed.
+function workFault(doc) {
+  const subgraphs = new Map((doc.graphs ?? []).map(graph => [graph.id, graph]));
+  const pixels = doc.width * doc.height;
+  const most = Math.min(MAX_LAYER_VISITS, Math.floor(MAX_PIXEL_VISITS / pixels));
+  const measured = new Map(), OPEN = 'open';
+  let fault = null;
+  const measure = graph => {
+    if (measured.get(graph) === OPEN) {
+      fault ??= 'A subgraph cannot show itself, directly or through other subgraphs';
+      return {cost: 1, machines: 0, depth: 0};
+    }
+    if (measured.has(graph)) return measured.get(graph);
+    measured.set(graph, OPEN);
+    const byId = new Map(graph.layers.map(layer => [layer.id, layer]));
+    const visits = (layer, depth = 0) => {
+      if (layer?.kind === 'copy' && depth === 0) return 1 + visits(byId.get(layer.source), 1);
+      const child = isInstance(layer) ? subgraphs.get(layer.graph) : null;
+      return child ? 1 + measure(child).cost : 1;
+    };
+    let cost = 0, machines = 0, depth = 0;
+    for (const layer of graph.layers) {
+      cost += visits(layer);
+      const child = isInstance(layer) ? subgraphs.get(layer.graph) : null;
+      if (!child) continue;
+      const inner = measure(child);
+      depth = Math.max(depth, 1 + inner.depth);
+      if (layer.kind === 'live') machines += 1 + inner.machines;
+    }
+    const result = {cost, machines, depth};
+    measured.set(graph, result);
+    const label = graphLabel(doc, graph);
+    if (depth > MAX_GRAPH_DEPTH) fault ??= `Subgraphs can be nested at most ${MAX_GRAPH_DEPTH} deep; ${graphLabel(doc, graph, false)} would nest ${depth}`;
+    if (cost > most) {
+      fault ??= most === MAX_LAYER_VISITS
+        ? `${label} would draw ${cost} layers; a graph draws at most ${MAX_LAYER_VISITS}, counting copies and the layers of subgraphs`
+        : `${label} would draw ${cost} layers; at ${doc.width} × ${doc.height} a graph draws at most ${most}, counting copies and the layers of subgraphs`;
+    }
+    if (machines > MAX_MACHINES) fault ??= `${label} would run ${machines} live subgraphs; a graph runs at most ${MAX_MACHINES}, counting those inside them`;
+    return result;
+  };
+  measure(doc);
+  for (const graph of subgraphs.values()) measure(graph);
+  return fault;
+}
+
+function poolFault(doc) {
+  const drawings = poolOrder(doc).length;
+  if (drawings > MAX_FRAMES) return `An animation can hold at most ${MAX_FRAMES} drawings`;
+  if (drawings * frameBytes(doc) > MAX_PIXEL_BYTES) return 'The drawings of this animation would exceed 32 MiB';
+  return null;
+}
+
+// The metadata limit of the version the document is written in: 1 MiB for
+// format 1, 8 MiB for format 2. Format 2 is first bounded without writing
+// the cels and keys out (layeredMetadataBound), and written only when the
+// bound is over the limit.
+export function metadataFault(doc) {
+  if (isV1Representable(doc)) return v1MetadataFits(doc) ? null : METADATA_LIMIT_MESSAGE(MAX_METADATA_BYTES);
+  if (layeredMetadataBound(doc) <= MAX_LAYERED_METADATA_BYTES) return null;
+  const bytes = new TextEncoder().encode(JSON.stringify(layeredMetadata(doc))).length;
+  return bytes <= MAX_LAYERED_METADATA_BYTES ? null : METADATA_LIMIT_MESSAGE(MAX_LAYERED_METADATA_BYTES);
+}
+
+// An upper bound of the bytes layeredMetadata writes for a document whose
+// pool fits (at most 4096 drawings, so a cel takes at most 4 digits, as a
+// clip cel of at most 1024 steps does) and whose keys lie on steps below
+// 1024. It looks at each cel list and track by its length only.
+// JSON.stringify writes a number in at most 25 characters
+// ("-0.0000012345678901234567"), and a UTF-16 unit of a string in at most 6
+// bytes (an escape).
+const NUMBER = 25;
+const CEL = 5;
+// {"t":1023,"v":N,"curve":[N,N,N,N]} and a comma.
+const KEY = 30 + 5 * NUMBER;
+const text = value => typeof value === 'string' ? 2 + 6 * value.length : jsonBound(value);
+
+function jsonBound(value) {
+  if (typeof value === 'number') return NUMBER;
+  if (typeof value === 'string') return text(value);
+  if (value === null || typeof value !== 'object') return 5;
+  let bytes = 2;
+  if (Array.isArray(value)) for (const item of value) bytes += jsonBound(item) + 1;
+  else for (const [name, item] of Object.entries(value)) bytes += text(name) + jsonBound(item) + 2;
+  return bytes;
+}
+
+export function layeredMetadataBound(doc) {
+  const parameters = list => (list ?? []).reduce((sum, parameter) => sum + 40 + text(parameter.name) + 3 * NUMBER, 2);
+  const graphBody = graph => {
+    let bytes = 64 + parameters(graph.parameters);
+    for (const layer of graph.layers) {
+      bytes += 160 + text(layer.name) + 6 * NUMBER;
+      for (const name of Object.keys(layer.values ?? {})) bytes += text(name) + NUMBER + 2;
+      for (const assignment of layer.assignments ?? []) bytes += 48 + text(assignment.property) + text(assignment.parameter) + NUMBER;
+    }
+    for (const node of graph.nodes) bytes += 32 + text(node.name) + 3 * NUMBER;
+    for (const edge of graph.edges) {
+      bytes += 120 + text(edge.name ?? '') + 4 * NUMBER;
+      for (const entry of edge.content ?? []) {
+        bytes += 80 + 2 * NUMBER + (Array.isArray(entry.cels) ? CEL * entry.cels.length : jsonBound(entry.cels));
+        for (const [name, track] of Object.entries(entry.tracks ?? {})) bytes += text(name) + 4 + (Array.isArray(track) ? KEY * track.length : jsonBound(track));
+        if (entry.generator != null) bytes += jsonBound(generatorOf(entry.generator));
+      }
+    }
+    return bytes;
+  };
+  let bytes = 200 + 5 * NUMBER + graphBody(doc) + jsonBound(doc.palette ?? []);
+  for (const graph of doc.graphs ?? []) bytes += 80 + text(graph.name) + 3 * NUMBER + graphBody(graph) + jsonBound(originOf(graph.origin));
+  return bytes;
 }
 
 // The format 1 metadata of a pixel document, with `frames(edge)` giving
@@ -580,7 +1030,7 @@ function encodeVector(doc) {
   validateMetadata(meta, 0, 'vector');
   const metaBytes = metadataBytes(meta);
   if (metaBytes.length > MAX_VECTOR_METADATA_BYTES) fail('animation metadata exceeds 8 MiB');
-  return container(doc, FORMAT_BYTES.vector, 0, metaBytes, 0);
+  return container(doc, VERSION, FORMAT_BYTES.vector, 0, metaBytes, 0);
 }
 
 // The metadata text of a file, which passes the text checks every reader
@@ -592,13 +1042,13 @@ function metadataBytes(meta) {
   return new TextEncoder().encode(text);
 }
 
-// The header and metadata, followed by `pixelBytes` zero bytes for the caller
-// to fill.
-function container(doc, formatByte, frameCount, metaBytes, pixelBytes) {
+// The header of `version` and the metadata, followed by `pixelBytes` zero
+// bytes for the caller to fill.
+function container(doc, version, formatByte, frameCount, metaBytes, pixelBytes) {
   const out = new Uint8Array(HEADER_LEN + metaBytes.length + pixelBytes);
   const view = new DataView(out.buffer);
   out.set([...MAGIC].map(char => char.charCodeAt(0)), 0);
-  view.setUint16(4, VERSION, true);
+  view.setUint16(4, version, true);
   out[6] = formatByte;
   out[7] = 0;
   view.setUint16(8, doc.width, true);

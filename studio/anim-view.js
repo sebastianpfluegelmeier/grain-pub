@@ -11,9 +11,12 @@
 // nothing for the other kind of animation, while keys and the preview go only
 // to the components on show.
 
-import {decodeAnimation, encodeAnimation, MAX_SIDE} from './anim-format.js';
+import {decodeAnimation, encodeAnimation, editRefusal, formatNotice, isV1Representable, MAX_SIDE} from './anim-format.js';
 import {newAnimation, createHistory, recordEdit, undo, redo, groupByFolder, uniqueName,
-  checkAnimationName, nodeById, edgeById, celsOf, resizeAnimation, isVectorDocument, ANCHORS, FORMATS, VECTOR, MAX_FPS, EXTENSION} from './anim-model.js';
+  checkAnimationName, nodeById, edgeById, celsOf, resizeAnimation, isVectorDocument, ANCHORS, FORMATS, VECTOR, MAX_FPS, EXTENSION,
+  allGraphs, graphById, graphIdOf, graphOfEdge, layerById, defaultLayerId, paintRefusal, beginNewCel, cancelNewCel, newCelEdit,
+  inPlaceEdit} from './anim-model.js';
+import {createCompositeCache, flatten, LIGHT_TABLE} from './anim-composite.js';
 import {createAnimationGraph} from './anim-graph.js';
 import {createAnimationCanvas} from './anim-canvas.js';
 import {createAnimationTimeline} from './anim-timeline.js';
@@ -33,6 +36,8 @@ export const AUTOSAVE_DELAY = 750;
 // Browsers refuse keepalive request bodies above 64 KiB in total.
 const KEEPALIVE_LIMIT = 60 * 1024;
 export const PLACE_KEY = 'studio-anim-place';
+// How the stage shows the layers other than the active one (6.3).
+export const LIGHT_TABLE_KEY = 'studio-anim-light-table';
 // A press on the − or + of a number field: how far it may move and still
 // change the field, and how long a finger or the Pencil holds it before it
 // steps without being released.
@@ -50,10 +55,12 @@ export const STUDIO_DELETE_NOTE = "Studio keeps a copy in the project's .cache/d
 // `onUseInTimeline(item)` and `onExport(item)` each add an action to the
 // selected list item when given. `deleteNote` is added to the delete
 // confirmation. `collapsible` adds buttons that hide the list and the graph
-// column while an animation is open, for small screens.
+// column while an animation is open, for small screens. `verifyHistory`
+// makes a scoped edit that changes edges outside its scope throw (tests).
 export function createAnimationView({parent, api, onError = () => {}, onSaved = () => {}, onStatus = () => {},
   onUseInTimeline = null, onExport = null, deleteNote = STUDIO_DELETE_NOTE, collapsible = false,
-  storage = globalThis.localStorage, clock}) {
+  storage = globalThis.localStorage, clock, verifyHistory = false}) {
+  const newHistory = () => createHistory({verify: verifyHistory});
   parent.classList.add('animation-view');
   parent.innerHTML = `
     <aside class="anim-list" aria-label="Animations">
@@ -62,6 +69,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     </aside>
     <section class="anim-canvas-area" aria-label="Drawing">
       <header class="anim-document" data-document></header>
+      <div class="anim-format-notice" data-format-notice role="status" hidden><p data-notice-text></p><button data-notice-flat>Duplicate as flattened</button><button class="anim-icon-button" data-notice-dismiss aria-label="Dismiss" title="Dismiss">${icon('x')}</button></div>
       <div id="anim-canvas" class="anim-region"></div>
       <div id="anim-vector-canvas" class="anim-region" hidden></div>
     </section>
@@ -214,6 +222,10 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
   }
   // The open asset: {folder, path, name, revision, doc, history}.
   let open = null;
+  // The keys of documents whose format notice (6.10) this session showed,
+  // and the one it shows now.
+  const noticed = new Set(), noticeBox = parent.querySelector('[data-format-notice]');
+  let noticeKey = null;
   // The selected state or edge, {kind: 'node' | 'edge', id}, or null. It is
   // view state, not part of the document or the undo history.
   let selection = null;
@@ -229,10 +241,28 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
   // edge exists. View state, stored per browser.
   let place = null;
   try { const stored = JSON.parse(storage?.getItem(PLACE_KEY) ?? 'null');if (stored && typeof stored === 'object') place = stored; } catch {}
-  // The preview values of the parameters of a vector animation, by name: the
-  // ones whose slider was moved. Editor state, never saved; a parameter
-  // without an entry shows its default.
+  // The preview values of parameters whose slider was moved: by name in a
+  // vector animation, by "<graph>:<name>" in a pixel one. Editor state, never
+  // saved; a parameter without an entry shows its default.
   const parameterValues = new Map();
+  // The graph on show (its id; 0 is the main graph) and the breadcrumb that
+  // leads to it, [{graph, layer}] from the main graph, each entered through
+  // `layer` of the graph before it or chosen directly (null). `places` keeps
+  // the edge and step each graph was left at. View state.
+  let shownGraph = 0, path = [{graph: 0, layer: null}];
+  const places = new Map();
+  // The active layer of each graph, by graph id, and the eye and lock of
+  // layers by "<graph>:<layer>" as {hidden, locked}. View state (6.2).
+  const activeLayers = new Map(), layerViews = new Map();
+  // How the stage shows the layers other than the active one: one of
+  // LIGHT_TABLE, kept per browser.
+  let lightTable = 'shown';
+  try { const stored = storage?.getItem(LIGHT_TABLE_KEY);if (LIGHT_TABLE.includes(stored)) lightTable = stored; } catch {}
+  // The cel a stroke is painting into while it shows nothing in the
+  // document (6.3), {edge, layer, step, id}, or null.
+  let pending = null;
+  // Composites of the open document (M6), keyed under `editVersion`.
+  const composites = createCompositeCache();
   let dirty = false, editVersion = 0, saveTimer = null, savePromise = null, saveAgain = false, saveError = null, conflict = null;
   const listeners = new Set();
   const activeVectorEdge = () => {
@@ -263,6 +293,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
       const result = recordEdit(open.history, open.doc, change, options);
       if (result !== undefined) {
         const frames = new Set(options.frames ?? []);
+        composites.painted(frames);
         if (Number.isInteger(options.frameIndex)) frameIndex = options.frameIndex;
         if (options.shape !== undefined) shapeIndex = typeof options.shape === 'function' ? options.shape(result) ?? null : options.shape;
         changed('edit', {frames: [...frames], entry: open.history.undo.at(-1)});
@@ -288,15 +319,16 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
       selection = value;
       notify('select');
     },
-    // The selected frame: {edge, index, id, count} for the active edge, or
-    // null when no edge is active or the active edge is a vector edge. The
-    // index is a step and `id` the cel of layer 0 there.
+    // The selected frame: {edge, index, id, count, layer} for the active
+    // edge, or null when no edge is active or the active edge is a vector
+    // edge. The index is a step, `layer` the active layer and `id` its cel
+    // there when it is a drawing layer, else null.
     get frame() {
       const edge = activeEdge === null || !open ? null : edgeById(open.doc, activeEdge);
-      const cels = edge && celsOf(edge);
-      if (!cels) return null;
-      const index = Math.max(0, Math.min(edge.steps - 1, frameIndex));
-      return {edge: edge.id, index, id: cels[index], count: edge.steps};
+      if (!edge || !Array.isArray(edge.content)) return null;
+      const index = Math.max(0, Math.min(edge.steps - 1, frameIndex)), layer = session.layer;
+      const drawing = layerById(graphOfEdge(open.doc, edge.id), layer)?.kind === 'drawing';
+      return {edge: edge.id, index, id: drawing ? celsOf(edge, layer)[index] : null, count: edge.steps, layer};
     },
     // The id of the active edge: the one the canvas and the timeline show,
     // or null.
@@ -333,24 +365,178 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
       shapeIndex = next;
       notify('shape');
     },
-    // The preview value of every parameter of the open vector animation, as
-    // {name: value} without a prototype, so a parameter may be called
-    // `constructor`. The canvas, its keyframe ghosts and the graph preview
-    // draw with these values.
+    // The preview value of every parameter, as an object without a
+    // prototype, so a parameter may be called `constructor`: by name in a
+    // vector animation, by "<graph>:<name>" for every graph of a pixel one
+    // (6.4). The canvas, its keyframe ghosts, the composites and the graph
+    // preview draw with these values.
     get parameterValues() {
       const values = Object.create(null);
-      for (const parameter of open?.doc.parameters ?? []) values[parameter.name] = parameterValues.get(parameter.name) ?? parameter.default;
+      for (const [key, parameter] of parameterEntries()) values[key] = parameterValues.get(key) ?? parameter.default;
       return values;
     },
-    // Sets the preview value of a parameter; null returns it to the default,
-    // which it then follows. Sends a `parameters` event when the value
-    // changes. Never an undo step.
-    setParameterValue(name, value) {
-      const parameter = open?.doc.parameters?.find(other => other.name === name);
+    // The values of one graph's parameters by name, for its composites.
+    graphParameters(id = session.graph) {
+      const values = Object.create(null), vector = open && isVectorDocument(open.doc);
+      for (const parameter of (open && graphById(open.doc, id))?.parameters ?? []) {
+        values[parameter.name] = parameterValues.get(vector ? parameter.name : `${id}:${parameter.name}`) ?? parameter.default;
+      }
+      return values;
+    },
+    // Sets the preview value of a parameter, of the graph on show or of
+    // `graph` in a pixel animation; null returns it to the default, which it
+    // then follows. Sends a `parameters` event when the value changes. Never
+    // an undo step.
+    setParameterValue(name, value, {graph = session.graph} = {}) {
+      const key = open && !isVectorDocument(open.doc) ? `${graph}:${name}` : name, parameter = parameterEntries().get(key);
       if (!parameter || (value !== null && (typeof value !== 'number' || !Number.isFinite(value)))) return;
-      const before = parameterValues.get(name) ?? parameter.default;
-      if (value === null) parameterValues.delete(name);else parameterValues.set(name, value);
+      const before = parameterValues.get(key) ?? parameter.default;
+      if (value === null) parameterValues.delete(key);else parameterValues.set(key, value);
       if ((value ?? parameter.default) !== before) notify('parameters');
+    },
+    // The graph on show: its id, 0 for the main graph (6.4).
+    get graph() { return open && graphById(open.doc, shownGraph) ? shownGraph : 0; },
+    // The breadcrumb, [{graph, layer}] from the main graph to the graph on
+    // show; `layer` is the layer of the graph before it that it was entered
+    // through, or null.
+    get path() { return path.map(step => ({...step})); },
+    // Shows graph `id` (a `graph` event): on `edge` at `step` when given,
+    // else where it was left. With `via`, a layer of the graph on show, the
+    // graph is entered through it and the breadcrumb grows; otherwise it is
+    // cut back to the graph, or leads to it from the main graph. Never an
+    // undo step.
+    setGraph(id, {edge, step, via = null} = {}) {
+      const graph = open && graphById(open.doc, id);
+      if (!graph) return;
+      places.set(session.graph, {edge: session.edge, step: session.frame?.index ?? 0});
+      const left = places.get(id);
+      // Only an instance of `id` on the graph on show enters it.
+      const through = via !== null && layerById(graphById(open.doc, session.graph), via)?.graph === id;
+      if (through) path = [...path, {graph: id, layer: via}];
+      else {
+        const at = path.findIndex(item => item.graph === id);
+        path = at >= 0 ? path.slice(0, at + 1) : [{graph: 0, layer: null}, ...(id === 0 ? [] : [{graph: id, layer: null}])];
+      }
+      shownGraph = id;
+      const target = [edge, left?.edge].find(candidate => candidate !== undefined && candidate !== null && graph.edges.some(other => other.id === candidate)) ?? null;
+      selection = target === null ? null : {kind: 'edge', id: target};
+      activeEdge = target;playhead = 0;shapeIndex = null;
+      frameIndex = Number.isInteger(step) ? step : target !== null && target === left?.edge ? left.step : 0;
+      notify('graph');
+    },
+    // The active layer of the graph on show (6.4): the one chosen last, else
+    // the bottom drawing layer, else the top layer; null without layers.
+    get layer() {
+      const graph = open && !isVectorDocument(open.doc) ? graphById(open.doc, session.graph) : null;
+      if (!graph) return null;
+      return layerById(graph, activeLayers.get(session.graph))?.id ?? defaultLayerId(graph) ?? graph.layers.at(-1)?.id ?? null;
+    },
+    // Makes a layer of the graph on show active (a `layer` event). Never an
+    // undo step.
+    selectLayer(id) {
+      const graph = open && graphById(open.doc, session.graph);
+      if (!graph || !layerById(graph, id) || id === session.layer) return;
+      activeLayers.set(session.graph, id);
+      notify('layer');
+    },
+    // The eye and the lock of a layer, {shown, locked}: view state, never
+    // saved (6.2). Hiding a layer on an edge is a document edit instead
+    // (setLayerHidden in anim-cels.js).
+    layerView(id, graph = session.graph) {
+      const value = layerViews.get(`${graph}:${id}`);
+      return {shown: !value?.hidden, locked: Boolean(value?.locked)};
+    },
+    // Changes the eye (`shown`) or the lock of a layer; a `layers` event.
+    setLayerView(id, {shown, locked} = {}, graph = session.graph) {
+      if (!open || !layerById(graphById(open.doc, graph) ?? {}, id)) return;
+      const before = session.layerView(id, graph);
+      const next = {hidden: !(shown ?? before.shown), locked: Boolean(locked ?? before.locked)};
+      if (next.hidden === !before.shown && next.locked === before.locked) return;
+      layerViews.set(`${graph}:${id}`, next);
+      notify('layers');
+    },
+    // How the stage shows the layers other than the active one: 'shown',
+    // 'faded' (35 %) or 'hidden' (LIGHT_TABLE), kept per browser.
+    get lightTable() { return lightTable; },
+    setLightTable(value) {
+      if (!LIGHT_TABLE.includes(value) || value === lightTable) return;
+      lightTable = value;
+      try { storage?.setItem(LIGHT_TABLE_KEY, value); } catch {}
+      notify('layers');
+    },
+    // The exact composite (S12, S8) of a step as a surface, or null: of
+    // `step` (default the selected one) of `edge` (default the active edge)
+    // of `graph` (default the graph on show) at `parameters` (default the
+    // sliders' values), with a cel being painted shown. With `stage` it is
+    // what the stage shows (6.3): guides at 50 %, the light table around the
+    // active layer, and no layer whose eye is off. Composites are cached
+    // within 64 MiB; the surface is shared, so never change it.
+    composite(request = {}) {
+      const complete = compositeRequest(request);
+      return complete && composites.composite(open.doc, complete, editVersion);
+    },
+    // The S7 entries of the same request, or null.
+    compositeEntries(request = {}) {
+      const complete = compositeRequest(request);
+      return complete && composites.entries(open.doc, complete, editVersion);
+    },
+    // The composite cache: {bytes, size, budget, stats}.
+    get composites() { return {bytes: composites.bytes, size: composites.size, budget: composites.budget, stats: composites.stats}; },
+    // Pixels of these drawings changed outside an edit (a stroke painting as
+    // the pointer moves, or Escape putting them back): composites that draw
+    // them are dropped. Edits, undo and redo do this themselves.
+    painted(ids) { composites.painted(ids); },
+    // Why the stage cannot paint `layer` on `edge` (6.3), or null. A layer
+    // whose eye is off is not on the stage, so a stroke there would not
+    // show: that is refused too.
+    paintRefusal({edge = session.edge, layer = session.layer} = {}) {
+      if (!open || edge === null || isVectorDocument(open.doc)) return 'Open a pixel animation and select an edge first.';
+      const graph = graphOfEdge(open.doc, edge), view = graph ? session.layerView(layer, graphIdOf(open.doc, graph)) : {shown: true, locked: false};
+      return paintRefusal(open.doc, edge, layer, {locked: view.locked}) ?? (view.shown ? null : 'The layer is hidden on the stage: its eye is off.');
+    },
+    // The cel a stroke paints into while it shows nothing in the document,
+    // {edge, layer, step, id}, or null.
+    get pending() { return pending && {...pending}; },
+    // Starts painting an empty cel (6.3): a blank drawing goes into
+    // `doc.pixels`, outside the history, and composites show it at the cel.
+    // Returns the pending cel. Throws when the layer cannot be painted or
+    // the cel shows a drawing.
+    beginCel({edge = session.edge, layer = session.layer, step = session.frame?.index} = {}) {
+      if (!open) throw new Error('Open an animation first.');
+      if (conflict) throw new Error('Reload or overwrite the animation before editing it.');
+      if (pending) throw new Error('A cel is being painted already.');
+      const refusal = session.paintRefusal({edge, layer});
+      if (refusal) throw new Error(refusal);
+      pending = beginNewCel(open.doc, {edge, layer, step});
+      composites.painted([pending.id]);
+      return {...pending};
+    },
+    // Ends the stroke on the pending cel: a blank drawing is deleted and
+    // nothing is recorded (undefined); otherwise the drawing and the cel are
+    // one undo step, scoped to the cel's edge.
+    commitCel() {
+      const cel = pending;
+      if (!cel || !open) return undefined;
+      pending = null;
+      const edit = newCelEdit(open.doc, cel);
+      if (!edit) { composites.painted([cel.id]);return undefined; }
+      return session.edit(edit.change, {...edit, edge: cel.edge});
+    },
+    // Drops the pending cel and its drawing.
+    cancelCel() {
+      if (!pending || !open) return;
+      cancelNewCel(open.doc, pending);
+      composites.painted([pending.id]);
+      pending = null;
+    },
+    // Records a stroke that painted into drawings as the pointer moved
+    // (6.3): `entries` [{id, data, base}] hold each pixel array it painted
+    // and a copy from before it. One undo step scoped to no edge, or
+    // undefined when nothing is left to record.
+    commitInPlace(entries, options = {}) {
+      if (!open) return undefined;
+      const edit = inPlaceEdit(open.doc, entries, options);
+      return edit ? session.edit(edit.change, {...edit, edge: options.edge}) : undefined;
     },
     // Selects the frame at `index` of the active edge. Sends a `frame` event
     // when it changes. Never an undo step.
@@ -382,9 +568,34 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     if (file.endsWith(EXTENSION) && !file.slice(0, -EXTENSION.length).includes('.')) path = path.slice(0, -EXTENSION.length);
     return library + '/' + path;
   }
+  // Whether a node or an edge of the graph on show exists.
   function exists({kind, id} = {}) {
-    if (!open) return false;
-    return kind === 'node' ? Boolean(nodeById(open.doc, id)) : kind === 'edge' ? Boolean(edgeById(open.doc, id)) : false;
+    const graph = open && graphById(open.doc, session.graph);
+    if (!graph) return false;
+    return kind === 'node' ? Boolean(nodeById(graph, id)) : kind === 'edge' ? graph.edges.some(edge => edge.id === id) : false;
+  }
+  // Every parameter that can have a preview value, by its key (see
+  // parameterValues).
+  function parameterEntries() {
+    const entries = new Map();
+    if (!open) return entries;
+    if (isVectorDocument(open.doc)) for (const parameter of open.doc.parameters ?? []) entries.set(parameter.name, parameter);
+    else for (const graph of allGraphs(open.doc)) for (const parameter of graph.parameters ?? []) entries.set(`${graphIdOf(open.doc, graph)}:${parameter.name}`, parameter);
+    return entries;
+  }
+  // A composite request with its defaults (session.composite), or null when
+  // it names no step of a pixel edge.
+  function compositeRequest({graph = session.graph, edge, step, parameters, view = null, stage = false} = {}) {
+    if (!open || isVectorDocument(open.doc)) return null;
+    const source = graphById(open.doc, graph), edgeId = edge ?? (graph === session.graph ? session.edge : null);
+    const shown = source?.edges.find(other => other.id === edgeId);
+    if (!shown) return null;
+    const index = step ?? (edgeId === session.edge ? session.frame.index : 0);
+    if (!Number.isInteger(index) || index < 0 || index >= shown.steps) return null;
+    const hidden = source.layers.filter(layer => !session.layerView(layer.id, graph).shown).map(layer => layer.id);
+    return {graph, edge: edgeId, step: index, parameters: parameters ?? session.graphParameters(graph),
+      pending: pending?.edge === edgeId ? pending : null,
+      view: stage ? {active: graph === session.graph ? session.layer : null, others: lightTable, guides: true, hidden} : view};
   }
   // Components mounted into `regions`; each may implement update(event),
   // handleKey(event) and destroy().
@@ -457,24 +668,32 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     regions.vectorCanvas.hidden = !vectorKind;regions.vectorTimeline.hidden = !vectorKind;
   }
 
-  // The playhead, the selected shape and the parameter sliders concern the
-  // vector components only (and the preview, which draws with the sliders),
-  // and the playhead moves on every animation frame while an edge plays.
+  // In a vector animation the playhead, the selected shape and the
+  // parameter sliders concern the vector components only (and the preview,
+  // which draws with the sliders), and the playhead moves on every
+  // animation frame while an edge plays. In a pixel animation the sliders
+  // change every composite, so every part hears of them.
   const VECTOR_REASONS = new Set(['time', 'shape', 'parameters']);
   function notify(reason, extra = {}) {
+    // An undo can remove the graph on show, or one the breadcrumb passes.
+    const gone = path.findIndex(item => !(open && graphById(open.doc, item.graph)));
+    if (gone >= 0) { path = path.slice(0, Math.max(1, gone));shownGraph = path.at(-1).graph; }
+    if (!open || !graphById(open.doc, shownGraph)) { shownGraph = 0;path = [{graph: 0, layer: null}]; }
     // An edit, undo or reload can remove the selected item.
     if (selection && !exists(selection)) selection = null;
     if (selection?.kind === 'edge' && selection.id !== activeEdge) { activeEdge = selection.id;frameIndex = 0;playhead = 0;shapeIndex = null; }
-    if (activeEdge !== null && !(open && edgeById(open.doc, activeEdge))) { activeEdge = null;frameIndex = 0;playhead = 0;shapeIndex = null; }
+    if (activeEdge !== null && !exists({kind: 'edge', id: activeEdge})) { activeEdge = null;frameIndex = 0;playhead = 0;shapeIndex = null; }
     if (session.shape === null) shapeIndex = null;
     // A value outlives its parameter only until the next event, so a new
     // parameter of the same name starts at its default.
-    for (const name of [...parameterValues.keys()]) if (!open?.doc.parameters?.some(parameter => parameter.name === name)) parameterValues.delete(name);
+    const known = parameterEntries();
+    for (const key of [...parameterValues.keys()]) if (!known.has(key)) parameterValues.delete(key);
     const event = {reason, doc: session.doc, asset: session.asset, selection: session.selection, frame: session.frame,
-      time: session.time, shape: session.shape, ...extra};
+      time: session.time, shape: session.shape, graph: session.graph, layer: session.layer, ...extra};
     const vectorParts = vector ? [vector.timeline, vector.canvas, vector.panel] : [];
     if (reason === 'parameters') vectorParts.push(preview);
-    for (const part of parts) if (!VECTOR_REASONS.has(reason) || vectorParts.includes(part)) part.update?.(event);
+    const routed = VECTOR_REASONS.has(reason) && !(reason === 'parameters' && open && !isVectorDocument(open.doc));
+    for (const part of parts) if (!routed || vectorParts.includes(part)) part.update?.(event);
     for (const listener of listeners) listener(event);
     remember();
   }
@@ -499,6 +718,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     if (!open || conflict) return false;
     const entry = apply(open.history, open.doc);
     if (!entry) return false;
+    composites.painted(entry.frames.keys());
     changed(reason, {entry});
     return true;
   }
@@ -516,6 +736,9 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     if (savePromise) { saveAgain = true; return savePromise; }
     if (!open || !dirty || conflict) return Promise.resolve();
     const target = open, version = editVersion;
+    // The notice of 6.10, on the first save in the session that writes a
+    // document opened in format 1 as format 2.
+    const notice = target.v1 && !noticed.has(keyOf(target)) ? formatNotice(target.doc) : null;
     savePromise = (async () => {
       try {
         const bytes = encodeAnimation(target.doc);
@@ -527,13 +750,14 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
         const item = items.find(entry => keyOf(entry) === keyOf(target));
         if (item) item.revision = result.revision;
         onSaved({folder: target.folder, path: target.path, revision: result.revision});
+        if (notice) { noticed.add(keyOf(target));showNotice(notice, target); }
       } catch (error) {
         if (error.status === 409) conflict = error.message;
         else { saveError = error; onError(error); }
       }
     })().finally(() => {
       savePromise = null;
-      renderDocument();status();
+      renderDocument();status();offerFlatten();
       if (saveAgain) { saveAgain = false; if (dirty && !conflict && !saveError) return save(); }
     });
     status();
@@ -561,27 +785,38 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     clearTimeout(saveTimer);saveTimer = null;
     open = next;dirty = false;conflict = null;saveError = null;editVersion++;selection = null;
     activeEdge = null;frameIndex = 0;playhead = 0;shapeIndex = null;
-    // The animation opens on the edge and step it was left at.
+    shownGraph = 0;path = [{graph: 0, layer: null}];places.clear();pending = null;composites.clear();
+    // The animation opens on the edge and step it was left at, in its graph.
     if (next && place?.folder === next.folder && place.path === next.path && edgeById(next.doc, place.edge)) {
+      shownGraph = graphIdOf(next.doc, graphOfEdge(next.doc, place.edge));
+      if (shownGraph !== 0) path.push({graph: shownGraph, layer: null});
       selection = {kind: 'edge', id: place.edge};activeEdge = place.edge;
       frameIndex = Number.isInteger(place.step) ? place.step : 0;
     }
-    // A reload keeps the sliders of the parameters that are still there.
-    if (reason !== 'reload') parameterValues.clear();
+    // A reload keeps the sliders of the parameters that are still there,
+    // the active layers and the eyes and locks.
+    if (reason !== 'reload') { parameterValues.clear();activeLayers.clear();layerViews.clear(); }
     if (next) selectedKey = keyOf(next);
+    if (next && next.v1 === undefined) next.v1 = !isVectorDocument(next.doc) && isV1Representable(next.doc);
+    if (!next || keyOf(next) !== noticeKey) showNotice(null);
     if (next && isVectorDocument(next.doc)) mountVector();
     applyKind();
     renderList();renderDocument();notify(reason);status();
   }
+  // A format 2 file decodes in full, but this editor cannot edit all of it
+  // yet (docs/animation-suite.md 6.10): opening one then fails with the
+  // refusal and leaves the file as it is.
   async function load(item) {
     const result = await api('animation?' + query({folder: item.folder, path: item.path}));
-    return {doc: decodeAnimation(result.bytes), revision: result.revision};
+    const doc = decodeAnimation(result.bytes), refusal = editRefusal(doc);
+    if (refusal) throw new Error(refusal);
+    return {doc, revision: result.revision};
   }
   async function reload() {
     if (!open) return;
     const target = open, {doc, revision} = await load(target);
     if (open !== target) return;
-    setOpen({...target, doc, revision, history: createHistory()}, 'reload');
+    setOpen({...target, doc, revision, history: newHistory()}, 'reload');
   }
   // Writes the open document over whatever is on disk now, or as a new file
   // when it was deleted.
@@ -617,7 +852,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     // The old document stayed editable while the file loaded.
     if (dirty && !await leaveOpen()) { selectedKey = open && keyOf(open);renderList();return; }
     if (version !== openVersion) return;
-    setOpen({folder: item.folder, path: item.path, name: item.name, revision, doc, history: createHistory()});
+    setOpen({folder: item.folder, path: item.path, name: item.name, revision, doc, history: newHistory()});
   }
   async function create({name, folder, format, width, height, fps}) {
     checkAnimationName(name);
@@ -625,7 +860,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     if (!await leaveOpen()) return false;
     const path = name + EXTENSION;
     const result = await api('animation?' + query({folder, path, revision: 'new'}), encodeAnimation(doc), true);
-    setOpen({folder, path, name, revision: result.revision, doc, history: createHistory()});
+    setOpen({folder, path, name, revision: result.revision, doc, history: newHistory()});
     await refresh();
     return true;
   }
@@ -646,6 +881,50 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     const copy = await api('animation-duplicate', {folder: item.folder, path: item.path, name});
     await refresh();
     await openItem(items.find(entry => keyOf(entry) === keyOf(copy)) ?? copy);
+  }
+  // The format notice (6.10) under the document header, with a button for
+  // Duplicate as flattened; `text` null hides it.
+  function showNotice(text, target = null) {
+    noticeKey = text ? keyOf(target) : null;
+    noticeBox.hidden = !text;
+    noticeBox.querySelector('[data-notice-text]').textContent = text ?? '';
+  }
+  noticeBox.querySelector('[data-notice-dismiss]').onclick = () => showNotice(null);
+  noticeBox.querySelector('[data-notice-flat]').onclick = async () => {
+    const item = open && items.find(entry => keyOf(entry) === keyOf(open));
+    if (!item) return;
+    try { await duplicateFlattened(item);showNotice(null); } catch (error) { onError(error); }
+  };
+  // Duplicate as flattened (6.10): "<name> flat", a format 1 file beside the
+  // item in which every step of every main edge is one drawing, the step's
+  // composite at the default parameters, for builds that cannot open
+  // format 2. The open document is flattened as the stage shows it, unsaved
+  // edits included. Returns the new list item; the open animation stays.
+  // The list offers Duplicate as flattened for the open animation once
+  // format 1 no longer holds it. Checked after each save rather than each
+  // edit, which keeps strokes cheap.
+  let offered = false;
+  function offerFlatten() {
+    const offer = Boolean(open) && flattenable({folder: open.folder, path: open.path});
+    if (offer !== offered) { offered = offer;renderList(); }
+  }
+  // Whether an item offers Duplicate as flattened: a format 2 file, or the
+  // open animation once format 1 no longer holds it.
+  function flattenable(item) {
+    if (item.error) return false;
+    if (open && keyOf(open) === keyOf(item) && !isVectorDocument(open.doc)) return !isV1Representable(open.doc);
+    return item.version === 2;
+  }
+  async function duplicateFlattened(item) {
+    const isOpen = open && keyOf(open) === keyOf(item);
+    if (isOpen) session.settle();
+    const bytes = encodeAnimation(flatten(isOpen ? open.doc : (await load(item)).doc));
+    const directory = item.path.slice(0, item.path.lastIndexOf('/') + 1);
+    const siblings = items.filter(entry => entry.folder === item.folder && entry.path.startsWith(directory) && !entry.path.slice(directory.length).includes('/'));
+    const name = uniqueName(item.name + ' flat', siblings.map(entry => entry.name)), path = directory + name + EXTENSION;
+    await api('animation?' + query({folder: item.folder, path, revision: 'new'}), bytes, true);
+    await refresh();
+    return items.find(entry => entry.folder === item.folder && entry.path === path) ?? {folder: item.folder, path, name};
   }
   async function remove(item) {
     if (!confirm([`Delete ${item.name}?`, deleteNote].filter(Boolean).join(' '))) return;
@@ -687,7 +966,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
         return `<div class="anim-item" data-key="${text(keyOf(item))}">
           <button class="anim-item-name" data-open aria-pressed="${selected}" title="${text(item.library + '/' + item.path)}">${text(item.name)}</button>
           ${item.error ? `<p class="anim-item-error">${text(item.error)}</p>` : ''}
-          ${selected ? `<div class="anim-item-actions"><button class="anim-icon-button" data-rename aria-label="Rename" title="Rename">${icon('pen')}</button><button class="anim-icon-button" data-duplicate aria-label="Duplicate" title="Duplicate">${icon('copy')}</button>${onExport ? `<button class="anim-icon-button" data-export aria-label="Export" title="Export as a .grainanim file">${icon('upload-simple')}</button>` : ''}<button class="anim-icon-button danger" data-delete aria-label="Delete" title="Delete">${icon('trash')}</button>${onUseInTimeline ? `<button data-use ${item.error ? 'disabled' : ''}>Use in timeline</button>` : ''}</div>` : ''}
+          ${selected ? `<div class="anim-item-actions"><button class="anim-icon-button" data-rename aria-label="Rename" title="Rename">${icon('pen')}</button><button class="anim-icon-button" data-duplicate aria-label="Duplicate" title="Duplicate">${icon('copy')}</button>${flattenable(item) ? `<button class="anim-icon-button" data-duplicate-flat aria-label="Duplicate as flattened" title="Duplicate as flattened: every step becomes one drawing, in format 1 for older builds">${icon('stacked-frames')}</button>` : ''}${onExport ? `<button class="anim-icon-button" data-export aria-label="Export" title="Export as a .grainanim file">${icon('upload-simple')}</button>` : ''}<button class="anim-icon-button danger" data-delete aria-label="Delete" title="Delete">${icon('trash')}</button>${onUseInTimeline ? `<button data-use ${item.error ? 'disabled' : ''}>Use in timeline</button>` : ''}</div>` : ''}
         </div>`;
       }).join('')}
     </section>`).join('') || '';
@@ -756,6 +1035,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     }
     else if (event.target.closest('[data-rename]')) startRename(item, node);
     else if (event.target.closest('[data-duplicate]')) await duplicate(item);
+    else if (event.target.closest('[data-duplicate-flat]')) await duplicateFlattened(item);
     else if (event.target.closest('[data-use]')) await useInTimeline(item);
     else if (event.target.closest('[data-export]')) await exportItem(item);
     else if (event.target.closest('[data-delete]')) await remove(item);
@@ -1024,6 +1304,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     changeRate,
     rename,
     duplicate,
+    duplicateFlattened,
     remove,
     reload,
     overwrite,

@@ -1,14 +1,18 @@
 // The dope sheet part of the animation editor (docs/animation-suite.md 6.1
 // and 6.2): the bar with playback of the edge alone, the step readout, the
 // drawings-per-second field, the onion skin settings with pins and the
-// ghosts from neighbouring edges, Loop range, Range, zoom and Compact/Full,
-// and the cel menu of M3 with Use drawing… and Repeat…. The grid itself is
-// anim-dopesheet.js; every cel edit is an anim-cels.js edit recorded through
-// it, except Tween, which the canvas runs.
+// ghosts from neighbouring edges, Loop range, Range, Ripple, the light table,
+// Add layer, zoom and Compact/Full, the cel menu with Use drawing… and
+// Repeat…, and the layer menu of M6. The grid itself is anim-dopesheet.js;
+// every cel and layer edit is an anim-cels.js edit recorded through it or
+// the session, except Tween, which the canvas runs.
 
-import {setFps, neighbourEdges, onionGhosts, edgeById, celsOf, nodeById, nodeLabel, isLoop, layerById, graphOfEdge, tweenSpan, MAX_FPS} from './anim-model.js';
-import {newDrawingAt, useDrawing, makeUnique, linkToPrevious, holdBy, splitHold, insertSteps, deleteSteps, copyCels, pasteCels, repeatBlock, retimeSteps,
-  reverseSteps, runAt, drawingUses, drawingNumbers, drawingChoices, REPEAT_MODES} from './anim-cels.js';
+import {setFps, neighbourEdges, onionGhosts, edgeById, celsOf, nodeById, nodeLabel, isLoop, layerById, layerLabel, graphOfEdge, graphIdOf, contentOf,
+  tweenSpan, MAX_FPS} from './anim-model.js';
+import {newDrawingAt, useDrawing, makeUnique, linkToPrevious, holdBy, splitHold, insertSteps, deleteSteps, copyCels, pasteCels, clearCels, repeatBlock, retimeSteps,
+  reverseSteps, runAt, drawingUses, drawingNumbers, drawingChoices, addLayer, renameLayer, moveLayer, setLayerGuide, setLayerHidden, duplicateLayer, deleteLayer,
+  REPEAT_MODES} from './anim-cels.js';
+import {LIGHT_TABLE} from './anim-composite.js';
 import {createDopeSheet, TOUCH_HOLD_MS} from './anim-dopesheet.js';
 import {GHOST_MODES, TWEEN_MODES} from './anim-paint.js';
 import {icon} from './icons.js';
@@ -22,7 +26,9 @@ const TEXT_TARGETS = 'input,textarea,select,[contenteditable],dialog';
 const now = () => globalThis.performance?.now() ?? Date.now();
 // The buttons that open a popover toggle it, so a press on them is not a
 // press outside it.
-const POPOVER_BUTTONS = '[data-cel-menu],[data-more-menu],[data-onion-menu]';
+const POPOVER_BUTTONS = '[data-cel-menu],[data-more-menu],[data-onion-menu],[data-light-menu],[data-layer-menu],[data-layer-name]';
+// The light table's choices (6.3), as the bar and its popover name them.
+const LIGHT_LABELS = {shown: ['Shown', 'Other layers shown in full'], faded: ['Faded', 'Other layers faded to 35 %'], hidden: ['Hidden', 'Other layers hidden']};
 
 // Brings the children of `node` in line with those of `next`, keeping the
 // nodes that stay: the same tag and data-focus, in the same place. The bar
@@ -97,7 +103,8 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
   const editable = () => Boolean(doc()) && !session.readOnly && !previewing;
 
   const sheet = createDopeSheet({parent: $('[data-sheet-host]'), session, storage, editable, playing: () => Boolean(playing),
-    pinned: () => pinned, onMenu: ({x, y}) => openPopover('cel', {x, y}), onStop: () => stop(), onChange: () => { renderBar();renderPopover(); }, onError});
+    pinned: () => pinned, onMenu: ({x, y}) => openPopover('cel', {x, y}), onLayerMenu: ({x, y, layer}) => openPopover('layer', {x, y, layer}),
+    onStop: () => stop(), onChange: () => { renderBar();renderPopover(); }, onError});
 
   // Onion skin ------------------------------------------------------------------------
 
@@ -223,7 +230,7 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
   const cel = (make, options) => sheet.record(() => make(doc(), frame().edge, frame().index, {layer: sheet.layer}), options);
   // A new blank drawing from this step to the end of its hold, or on a new step after the hold (N).
   const newDrawing = (mode = 'insert') => cel((d, edge, step, options) => newDrawingAt(d, edge, step, {...options, mode}));
-  const hold = k => cel((d, edge, step, options) => holdBy(d, edge, step, k, options));
+  const hold = k => cel((d, edge, step, options) => holdBy(d, edge, step, k, {...options, ripple: sheet.ripple}));
   const split = () => cel(splitHold);
   const unique = () => cel(makeUnique);
   const link = () => cel(linkToPrevious);
@@ -281,6 +288,44 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     return repeatBlock(doc(), edge.id, start, end, {mode: repeat.mode, until: last, layers: drawingLayers(layers)});
   }
   const repeatSelected = () => sheet.record(() => repeatEdit(sheet.selection));
+  // Clear (6.2): the selected cels of the selected drawing rows show nothing.
+  const clearEdit = selection => clearCels(doc(), selection.edge, selection.start, selection.end, {layers: drawingLayers(selection.layers)});
+  const clearSelected = () => sheet.record(() => clearEdit(sheet.selection));
+
+  // Layer edits (6.2) -------------------------------------------------------------------
+  //
+  // Each is an anim-cels.js layer edit recorded as one undo step; the layer
+  // it adds becomes active.
+
+  const shownGraph = () => graphOfEdge(doc(), activeEdge().id);
+  function layerEdit(make, {select = false} = {}) {
+    if (!editable() || !activeEdge()) return undefined;
+    stop();
+    try {
+      const edit = make(doc(), graphIdOf(doc(), shownGraph()));
+      const result = session.edit(edit.change, edit);
+      if (select && result) session.selectLayer(result.layer);
+      return result;
+    } catch (error) {
+      onError(error);
+      return undefined;
+    }
+  }
+  // A new layer's name: "Layer N" with the first N no layer of the graph is
+  // called, so it keeps its name when layers move (an unnamed layer is
+  // labelled by its place).
+  function newLayerName(graph) {
+    const taken = new Set(graph.layers.map(layer => layerLabel(graph, layer)));
+    let n = graph.layers.length + 1;
+    while (taken.has(`Layer ${n}`)) n++;
+    return `Layer ${n}`;
+  }
+  // Add layer: a drawing layer directly above the active one.
+  const addLayerEdit = (d, graphId) => {
+    const graph = shownGraph(), active = layerById(graph, sheet.layer);
+    return addLayer(d, {graph: graphId, at: active ? graph.layers.indexOf(active) + 1 : graph.layers.length, name: newLayerName(graph)});
+  };
+  const addDrawingLayer = () => layerEdit(addLayerEdit, {select: true});
   // Tween is the canvas's: it reads the selection mask and reports there.
   function tween(mode) {
     stop();
@@ -322,16 +367,40 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
   const fpsField = () => `<label class="anim-fps" title="Drawings per second at rate 1">Drawings / s<input data-fps data-focus="fps" type="number" min="1" max="${MAX_FPS}" step="1" value="${doc().fps}" ${session.readOnly ? 'disabled' : ''}></label>`;
   const toggle = (data, on, symbol, label, title) => `<button class="anim-icon-button" data-${data} data-focus="${data}" aria-pressed="${on}" aria-label="${label}" title="${title}">${icon(symbol)}</button>`;
   const opener = (data, kind, symbol, label, title, enabled = true, extra = '') => `<button class="anim-icon-button" data-${data} data-focus="${data}" aria-haspopup="${kind === 'cel' ? 'menu' : 'true'}" aria-expanded="${popover?.kind === kind}" aria-label="${label}" title="${title}" ${enabled ? '' : 'disabled'} ${extra}>${icon(symbol)}</button>`;
-  // The controls that Compact moves into More.
+  // Add layer, refused (and disabled, with the reason as its title) when the
+  // document cannot take another layer. Trying it checks the limits of the
+  // whole document, so the answer is kept until the document changes: the
+  // bar renders on every step of playback.
+  let docChanges = 0, addLayerMemo = {key: null, refused: null};
+  function addLayerButton() {
+    const key = `${docChanges}|${graphIdOf(doc(), shownGraph())}`;
+    if (addLayerMemo.key !== key) {
+      let refused = null;
+      try { addLayerEdit(doc(), graphIdOf(doc(), shownGraph())); } catch (error) { refused = error.message; }
+      addLayerMemo = {key, refused};
+    }
+    const refused = editable() ? addLayerMemo.refused : 'The animation cannot be changed now';
+    return `<button class="anim-icon-button" data-add-layer data-focus="add-layer" aria-label="Add layer" title="${text(refused ?? 'Add layer: a new drawing layer above the active one (Shift+N)')}" ${refused ? 'disabled' : ''}>${icon('stack-plus')}</button>`;
+  }
+  // The light table's three choices, for its popover and for More.
+  const lightChoices = () => `<span class="anim-popover-row anim-light-choices" role="group" aria-label="Other layers on the stage"><span class="anim-light-label" aria-hidden="true">Other layers</span>${LIGHT_TABLE.map(value =>
+    choice('light-table', value, session.lightTable === value, LIGHT_LABELS[value][0], null, `${LIGHT_LABELS[value][1]} while you draw; the animation is unchanged`)).join('')}</span>`;
+  // The controls that Compact moves into More, by name.
   function moreControls() {
-    const [low, high] = sheet.zoomLimits, cell = sheet.cell;
-    return [
-      fpsField(),
-      toggle('loop-range', loopRange, 'repeat', 'Loop range', 'Loop range: play the selected steps over and over'),
-      toggle('range', sheet.range, 'selection-plus', 'Range', 'Range: a tap extends the selection from where it started (Shift with a mouse)'),
-      `<span class="anim-sheet-zoom"><button class="anim-icon-button" data-sheet-zoom="-1" data-focus="zoom-out" aria-label="Narrower steps" title="Narrower steps (pinch with two fingers, or Ctrl and the wheel)" ${cell <= low ? 'disabled' : ''}>${icon('magnifying-glass-minus')}</button><button class="anim-icon-button" data-sheet-zoom="1" data-focus="zoom-in" aria-label="Wider steps" title="Wider steps" ${cell >= high ? 'disabled' : ''}>${icon('magnifying-glass-plus')}</button></span>`,
-      toggle('sheet-mode', !sheet.compact, 'rows', 'Full dope sheet', sheet.compact ? 'Full: show every layer' : 'Compact: the active layer only, so the drawing keeps its height'),
-    ];
+    const [low, high] = sheet.zoomLimits, cell = sheet.cell, light = session.lightTable;
+    return {
+      fps: fpsField(),
+      loop: toggle('loop-range', loopRange, 'repeat', 'Loop range', 'Loop range: play the selected steps over and over'),
+      range: toggle('range', sheet.range, 'selection-plus', 'Range', 'Range: a tap extends the selection from where it started (Shift with a mouse)'),
+      ripple: toggle('ripple', sheet.ripple, 'arrows-horizontal', 'Ripple', sheet.ripple
+        ? 'Ripple on: a longer or shorter hold and moved cels insert and delete steps on every layer'
+        : 'Ripple off: a longer hold overwrites the next cels, a shorter one empties its last cels, moved cels stay in their rows'),
+      light: opener('light-menu', 'light', 'stack', `Light table: other layers ${LIGHT_LABELS[light][0].toLowerCase()}`,
+        `Light table: how the other layers show while you draw (now ${LIGHT_LABELS[light][0].toLowerCase()})`, true, light === 'shown' ? '' : 'data-on'),
+      add: addLayerButton(),
+      zoom: `<span class="anim-sheet-zoom"><button class="anim-icon-button" data-sheet-zoom="-1" data-focus="zoom-out" aria-label="Narrower steps" title="Narrower steps (pinch with two fingers, or Ctrl and the wheel)" ${cell <= low ? 'disabled' : ''}>${icon('magnifying-glass-minus')}</button><button class="anim-icon-button" data-sheet-zoom="1" data-focus="zoom-in" aria-label="Wider steps" title="Wider steps" ${cell >= high ? 'disabled' : ''}>${icon('magnifying-glass-plus')}</button></span>`,
+      mode: toggle('sheet-mode', !sheet.compact, 'rows', 'Full dope sheet', sheet.compact ? 'Full: show every layer' : 'Compact: the active layer only, so the drawing keeps its height'),
+    };
   }
   function renderBar() {
     const d = doc(), edge = activeEdge(), f = frame();
@@ -359,15 +428,18 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     const cel = opener('cel-menu', 'cel', 'dots-three-vertical', 'Cel menu', 'Cel menu: edits of the selected cels (also a long press or a right-click on them)', editable());
     let items;
     if (compact) {
-      // Range and Loop range stay on until turned off, so More is marked
-      // while either is on: they change what a tap and Play do.
+      // Range and Loop range stay on until turned off, and Ripple once it
+      // is off, so More is marked while one of them is: they change what a
+      // tap, Play and a drag of a hold do.
       const on = [loopRange && 'Loop range', sheet.range && 'Range'].filter(Boolean).join(' and ');
-      const more = opener('more-menu', 'more', 'dots-three', on ? `More, ${on} on` : 'More', `Drawings per second, Loop range, Range, zoom and Full${on ? ` (${on} on)` : ''}`, true, on ? 'data-on' : '');
+      const marked = [on && `${on} on`, !sheet.ripple && 'Ripple off'].filter(Boolean).join(', ');
+      const more = opener('more-menu', 'more', 'dots-three', marked ? `More, ${marked}` : 'More',
+        `Drawings per second, Loop range, Range, Ripple, the light table, Add layer, zoom and Full${marked ? ` (${marked})` : ''}`, true, marked ? 'data-on' : '');
       items = [transport, readout, onionGroup, cel, more];
     }
     else {
-      const [fps, loop, range, zoom, mode] = moreControls();
-      items = [transport, readout, fps, onionGroup, loop, range, cel, zoom, mode];
+      const {fps, loop, range, ripple, light, add, zoom, mode} = moreControls();
+      items = [transport, readout, fps, onionGroup, loop, range, ripple, `<span class="anim-layer-tools">${light}${add}</span>`, cel, zoom, mode];
     }
     const next = document.createElement('div');
     next.innerHTML = items.join('');
@@ -383,8 +455,13 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
 
   function popoverContent(kind) {
     const edge = activeEdge(), f = frame(), selection = sheet.selection ?? {layers: [], start: f.index, end: f.index};
-    if (kind === 'more') return `<div class="anim-popover-row">${moreControls().join('')}</div>`;
+    if (kind === 'more') {
+      const {fps, loop, range, ripple, add, zoom, mode} = moreControls();
+      return `<div class="anim-popover-row">${[fps, loop, range, ripple, add, zoom, mode].join('')}</div>${lightChoices()}`;
+    }
     if (kind === 'onion') return onionContent();
+    if (kind === 'light') return lightChoices();
+    if (kind === 'layer') return layerContent(edge);
     if (kind === 'use') return useContent(edge, f);
     if (kind === 'repeat') return repeatContent(edge, selection);
     const can = editable(), d = doc(), layer = sheet.layer, drawing = layerById(graphOfEdge(d, edge.id), layer)?.kind === 'drawing';
@@ -407,8 +484,10 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
       item('make-unique', 'Make unique', here(makeUnique), `Give this hold its own copy of the drawing, which is also shown at ${places} other place${places === 1 ? '' : 's'}`),
       item('split-hold', 'Split hold', here(splitHold), 'A copy of this drawing from this step to the end of the hold'),
       item('link-previous', 'Link to previous', here(linkToPrevious), 'Show the drawing before this hold here too, so the two holds become one'),
-      item('hold="1"', 'Hold +1', refusal(() => holdBy(d, edge.id, f.index, 1, {layer})), 'Show this drawing one step longer; the other layers hold'),
-      item('hold="-1"', 'Hold −1', refusal(() => holdBy(d, edge.id, f.index, -1, {layer})), 'Show this drawing one step shorter'),
+      item('hold="1"', 'Hold +1', refusal(() => holdBy(d, edge.id, f.index, 1, {layer, ripple: sheet.ripple})),
+        sheet.ripple ? 'Show this drawing one step longer; the other layers hold' : 'Show this drawing one step longer, over the next cel (Ripple is off)'),
+      item('hold="-1"', 'Hold −1', refusal(() => holdBy(d, edge.id, f.index, -1, {layer, ripple: sheet.ripple})),
+        sheet.ripple ? 'Show this drawing one step shorter' : 'Show this drawing one step shorter, leaving its last cel empty (Ripple is off)'),
       item('insert-steps', `Insert ${count}`, refusal(() => insertSteps(d, edge.id, selection.end + 1, steps)), `Insert ${count} after the selection on every layer; each layer holds its cel there`),
       item('delete-frame', `Delete ${count}`, refusal(() => deleteSteps(d, edge.id, selection.start, selection.end)), 'Delete the selected steps from every layer'),
       item('copy-frames', 'Copy', refusal(() => copyCels(d, edge.id, selection.start, selection.end, {layers: rows})), 'Copy the selected cels'),
@@ -417,8 +496,9 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
       item('reverse-frames', 'Reverse', refusal(() => reverseSteps(d, edge.id, a, b)), `Play ${which} backwards`),
       item('retime="2"', 'Retime ×2', refusal(() => retimeSteps(d, edge.id, a, b, 2)), `Show ${which} twice as long, on every layer`),
       item('retime="0.5"', 'Retime ×½', refusal(() => retimeSteps(d, edge.id, a, b, 1 / 2)), `Keep every other one of ${which}, on every layer`),
-      ...(onTween ? TWEEN_MODES.map(mode => item(`tween="${mode}"`, `Tween: ${mode}`, refusal(() => tweenSpan(d, edge.id, f.index)),
+      ...(onTween ? TWEEN_MODES.map(mode => item(`tween="${mode}"`, `Tween: ${mode}`, refusal(() => tweenSpan(d, edge.id, f.index, {layer})),
         `Fill the blank drawings after this hold up to the next drawn one, ${mode === 'dissolve' ? 'flipping whole pixels' : 'mixing every channel'}`)) : []),
+      item('clear-cels', 'Clear', refusal(() => clearEdit(selection)), 'Empty the selected cels; the steps, their keys and the other layers stay'),
     ].join('');
   }
   function onionContent() {
@@ -450,6 +530,39 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
       </div>
       <div class="anim-use-grid">${tiles.join('')}</div>`;
   }
+  // The layer menu of M6 (6.2) for the layer it was opened for: its name,
+  // the eye and the lock (view state), Guide and Hide on this edge, then the
+  // edits of its place and its copies. Each edit is tried as the menu
+  // renders, so a refused one is disabled with the reason as its title.
+  function layerContent(edge) {
+    const d = doc(), graph = graphOfEdge(d, edge.id), graphId = graphIdOf(d, graph), layer = layerById(graph, popover.layer);
+    if (!layer) return '';
+    const can = editable(), label = layerLabel(graph, layer), index = graph.layers.indexOf(layer), view = session.layerView(layer.id, graphId);
+    const hiddenHere = Boolean(contentOf(edge, layer.id)?.hidden);
+    const refusal = make => {
+      if (!can) return 'The animation cannot be changed now';
+      try { make();return null; } catch (error) { return error.message; }
+    };
+    const toggleItem = (data, on, label, refused, title) => `<button class="anim-choice" data-${data} aria-pressed="${on}" title="${text(refused ?? title)}" ${refused ? 'disabled' : ''}>${label}</button>`;
+    const item = (data, label, refused, title) => `<button role="menuitem" data-${data} title="${text(refused ?? title)}" ${refused ? 'disabled' : ''}>${label}</button>`;
+    return `<label class="anim-layer-rename">Name<input data-layer-rename maxlength="64" autocomplete="off" value="${text(layer.name)}" placeholder="${text(label)}" ${can ? '' : 'disabled'}></label>
+      <div class="anim-popover-row" role="group" aria-label="${text(label)} while you draw">
+        ${toggleItem('layer-shown', view.shown, `${icon(view.shown ? 'eye' : 'eye-slash')}<span>Shown</span>`, null, 'Shown on the stage while you draw; hiding it leaves the animation unchanged')}
+        ${toggleItem('layer-locked', view.locked, `${icon(view.locked ? 'lock-simple' : 'lock-simple-open')}<span>Locked</span>`, null, 'Locked: nothing paints on it; the animation is unchanged')}
+      </div>
+      <div class="anim-popover-row" role="group" aria-label="${text(label)} in the animation">
+        ${toggleItem('layer-guide', layer.guide, 'Guide', layer.kind === 'drawing' ? refusal(() => setLayerGuide(d, graphId, layer.id, !layer.guide)) : 'Only a drawing layer can be a guide',
+          'Rough layer: shown while drawing, never in the animation')}
+        ${toggleItem('layer-hide', hiddenHere, 'Hide on this edge', refusal(() => setLayerHidden(d, edge.id, layer.id, !hiddenHere)), 'Hidden on this edge in the animation; other edges still show it')}
+      </div>
+      <div class="anim-layer-items" role="group" aria-label="Edit ${text(label)}">
+        ${item('layer-up', 'Move up', refusal(() => moveLayer(d, graphId, layer.id, index + 1)), 'Draw this layer over the one above it')}
+        ${item('layer-down', 'Move down', refusal(() => moveLayer(d, graphId, layer.id, index - 1)), 'Draw this layer under the one below it')}
+        ${item('layer-duplicate="share"', 'Duplicate', refusal(() => duplicateLayer(d, graphId, layer.id, {drawings: 'share'})), 'A copy of this layer above it that shows the same drawings')}
+        ${item('layer-duplicate="copy"', 'Duplicate drawings', refusal(() => duplicateLayer(d, graphId, layer.id, {drawings: 'copy'})), 'A copy of this layer above it with copies of its drawings, to change on their own')}
+        ${item('layer-delete', 'Delete', refusal(() => deleteLayer(d, graphId, layer.id)), 'Delete this layer and what it shows on every edge (undo brings it back)')}
+      </div>`;
+  }
   // Repeat…: Loop or Ping-pong, over the rest of the edge or up to a step.
   function repeatContent(edge, selection) {
     const {start, end} = selection, last = edge.steps - 1, rest = repeat.until === null;
@@ -467,10 +580,12 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
   }
   // The popovers that edit the document.
   const EDITS = ['cel', 'use', 'repeat'];
-  function openPopover(kind, {x = 0, y = 0, anchor = null} = {}) {
+  function openPopover(kind, {x = 0, y = 0, anchor = null, layer = null} = {}) {
     if (!activeEdge() || (EDITS.includes(kind) && !editable())) return;
+    // The layer menu's header or button closes the menu it opened.
+    if (kind === 'layer' && popover?.kind === 'layer' && popover.layer === layer) { closePopover();return; }
     stop();
-    popover = {kind, x, y, anchor};
+    popover = {kind, x, y, anchor, layer};
     renderPopover();
     renderBar();
   }
@@ -489,14 +604,16 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     const {kind} = popover;
     pop.hidden = false;pop.dataset.kind = kind;
     pop.setAttribute('role', kind === 'cel' ? 'menu' : 'group');
-    pop.setAttribute('aria-label', {cel: 'Cel menu', use: 'Use drawing', repeat: 'Repeat', onion: 'Onion skin settings', more: 'More'}[kind]);
+    pop.setAttribute('aria-label', {cel: 'Cel menu', use: 'Use drawing', repeat: 'Repeat', onion: 'Onion skin settings', more: 'More', light: 'Light table', layer: 'Layer menu'}[kind]);
     pop.innerHTML = popoverContent(kind);
     if (kind === 'use') for (const canvas of pop.querySelectorAll('[data-use-thumb]')) copyThumbnail(canvas, sheet.thumbnail(Number(canvas.dataset.useThumb)));
     const button = popover.anchor && bar.querySelector(`[data-focus="${popover.anchor}"]`);
     // The bar button it opened from is gone (Full has no More), so it closes.
     if (popover.anchor && !button) { closePopover();return; }
     const part = parent.getBoundingClientRect(), anchor = button?.getBoundingClientRect();
-    const x = anchor ? anchor.left : popover.x, y = anchor ? anchor.top : popover.y;
+    // A bar popover opens above the whole bar, so that on a wrapped bar it
+    // never covers the buttons of the row above its own.
+    const x = anchor ? anchor.left : popover.x, y = anchor ? Math.min(anchor.top, bar.getBoundingClientRect().top) : popover.y;
     pop.style.left = Math.max(0, Math.min(x - part.left, part.width - pop.offsetWidth)) + 'px';
     pop.style.bottom = Math.max(0, part.bottom - y + 4) + 'px';
   }
@@ -567,6 +684,12 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     else if (is('[data-unpin-all]')) clearPins();
     else if (is('[data-loop-range]')) { loopRange = !loopRange;render(); }
     else if (is('[data-range]')) sheet.setRange(!sheet.range);
+    else if (is('[data-ripple]')) sheet.setRipple(!sheet.ripple);
+    else if (is('[data-light-menu]')) togglePopover('light', 'light-menu');
+    else if (is('[data-light-table]')) session.setLightTable(button.dataset.lightTable);
+    else if (is('[data-add-layer]')) { if (popover?.kind === 'more') closePopover();addDrawingLayer(); }
+    else if (is('[data-clear-cels]')) clearSelected();
+    else if (is('[data-layer-shown],[data-layer-locked],[data-layer-guide],[data-layer-hide],[data-layer-up],[data-layer-down],[data-layer-duplicate],[data-layer-delete]')) layerAction(button, from);
     else if (is('[data-sheet-zoom]')) sheet.zoomBy(Number(button.dataset.sheetZoom));
     else if (is('[data-sheet-mode]')) sheet.setCompact(!sheet.compact);
     else if (is('[data-cel-menu]')) togglePopover('cel', 'cel-menu');
@@ -593,6 +716,23 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     else if (is('[data-tween]')) tween(button.dataset.tween);
     if (popover && popover.kind !== 'cel') renderPopover();
   }
+  // An item of the layer menu, for the layer the menu was opened for. Moves
+  // open the menu again where it was, so a layer can be moved step by step.
+  function layerAction(button, from) {
+    const is = selector => button.matches(selector), d = doc(), edge = activeEdge(), graph = shownGraph(), id = from?.layer, layer = layerById(graph, id);
+    if (!layer) return;
+    const graphId = graphIdOf(d, graph), view = session.layerView(id, graphId), index = graph.layers.indexOf(layer);
+    if (is('[data-layer-shown]')) session.setLayerView(id, {shown: !view.shown}, graphId);
+    else if (is('[data-layer-locked]')) session.setLayerView(id, {locked: !view.locked}, graphId);
+    else if (is('[data-layer-guide]')) layerEdit((doc, g) => setLayerGuide(doc, g, id, !layer.guide));
+    else if (is('[data-layer-hide]')) layerEdit(doc => setLayerHidden(doc, edge.id, id, !contentOf(edge, id)?.hidden));
+    else if (is('[data-layer-duplicate]')) layerEdit((doc, g) => duplicateLayer(doc, g, id, {drawings: button.dataset.layerDuplicate}), {select: true});
+    else if (is('[data-layer-delete]')) layerEdit((doc, g) => deleteLayer(doc, g, id));
+    else {
+      layerEdit((doc, g) => moveLayer(doc, g, id, index + (is('[data-layer-up]') ? 1 : -1)));
+      openPopover('layer', {x: from.x, y: from.y, layer: id});
+    }
+  }
   function openReadout() {
     stop();
     readoutOpen = true;
@@ -611,6 +751,10 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     else if (input.matches('[data-onion-opacity]')) setOnion({opacity: Number(input.value)});
     else if (input.matches('[data-onion-colour]')) setOnion({colour: input.value});
     else if (input.matches('[data-repeat-until]')) { const value = Math.round(Number(input.value));if (Number.isFinite(value)) repeat.until = value - 1; }
+    else if (input.matches('[data-layer-rename]') && popover?.kind === 'layer') {
+      const id = popover.layer, name = input.value.trim();
+      if (name !== layerById(shownGraph(), id)?.name) layerEdit((d, g) => renameLayer(d, g, id, name));
+    }
     else if (input.matches('[data-onion-before],[data-onion-after]')) choose(input.matches('[data-onion-before]') ? 'before' : 'after', input.value === 'none' ? null : input.value === 'loops' ? undefined : input.value === 'all' ? 'all' : Number(input.value));
     if (popover && popover.kind !== 'cel' && pop.contains(input)) renderPopover();
   });
@@ -632,25 +776,30 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
   });
 
   // Keys of 6.9 that belong to the timeline: , and . step through the edge,
-  // N adds a new drawing after the hold, O switches the onion skin, and
-  // Escape closes an open popover.
+  // N adds a new drawing after the hold, Shift+N a drawing layer (6.11), O
+  // switches the onion skin, and Escape closes an open popover.
   function handleKey(event) {
     if (!doc() || event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return false;
     if (event.key === 'Escape' && popover) { event.preventDefault();closePopover();return true; }
     if (event.target?.closest?.(TEXT_TARGETS)) return false;
     const f = frame(), key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
     if ((key === ',' || key === '.') && f) { event.preventDefault();stop();select(f.index + (key === '.' ? 1 : -1));return true; }
+    if (key === 'n' && event.shiftKey && f && editable()) { event.preventDefault();addDrawingLayer();return true; }
     if (key === 'n' && f && editable()) { event.preventDefault();newDrawing();return true; }
     if (key === 'o' && f) { event.preventDefault();setOnion({on: !onion.on});return true; }
     return false;
   }
 
   function update(event) {
+    if (['open', 'close', 'reload', 'edit', 'undo', 'redo'].includes(event.reason)) docChanges++;
     if (['open', 'close', 'reload'].includes(event.reason)) { stop();choices.clear();readoutOpen = false;closePopover(); }
     // A reload keeps the pins whose drawings still exist; another animation starts without any.
     if (event.reason === 'open' || event.reason === 'close') pinned.clear();
     else if (doc()) for (const id of [...pinned]) if (!doc().pixels.has(id)) pinned.delete(id);
     if (playing && activeEdge()?.id !== playEdge) stop();
+    // The layer menu belongs to its layer: it closes when another becomes
+    // active, or when its layer is gone.
+    if (popover?.kind === 'layer' && popover.layer !== sheet.layer && !['frame', 'parameters', 'layers'].includes(event.reason)) closePopover();
     sheet.update(event);
     renderBar();
     // Playback rebuilds the bar on every step; an open popover is left alone then.

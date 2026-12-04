@@ -44,6 +44,11 @@ main.full-height-layout > #animation-view { grid-row: 1 / -1; grid-column: 1 / -
 .anim-canvas-area { grid-column: 3; grid-row: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; container-type: inline-size; }
 .anim-document { min-height: 32px; flex-shrink: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0 24px; border-bottom: 1px dotted var(--line); }
 .anim-document .anim-empty { margin: 0; }
+.anim-format-notice { flex-shrink: 0; display: flex; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px dotted var(--line); font-size: 12px; }
+.anim-format-notice[hidden] { display: none; }
+.anim-format-notice p { flex: 1; margin: 0; min-width: 0; text-transform: none; }
+.anim-format-notice button { flex-shrink: 0; }
+@media (pointer: coarse) { .anim-format-notice button { min-height: 44px; } .anim-format-notice .anim-icon-button { min-width: 44px; } }
 .anim-document-title { display: flex; align-items: baseline; gap: 12px; min-width: 0; margin-right: auto; line-height: 32px; }
 .anim-document-title h2 { margin: 0; font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-transform: none; }
 .anim-document-size { color: var(--muted); font: 11px var(--mono); white-space: nowrap; }
@@ -263,6 +268,14 @@ main.full-height-layout > #animation-view { grid-row: 1 / -1; grid-column: 1 / -
 .anim-stage.panning .anim-display { cursor: grab; }
 .anim-stage-empty { position: absolute; left: 16px; right: 16px; top: 50%; margin: 0; text-align: center; color: var(--muted); font-size: 12px; }
 .anim-stage-empty[hidden] { display: none; }
+/* What the stage says about the active layer (6.3), over its top edge: a
+   pen stroke that starts on the text still reaches the canvas below. */
+.anim-stage-notice { position: absolute; z-index: 1; top: 6px; left: 6px; max-width: calc(100% - 12px); display: flex; align-items: center; gap: 4px 12px; flex-wrap: wrap; margin: 0; padding: 4px 10px;
+  border: 1px dotted var(--line); background: color-mix(in srgb, var(--bg) 90%, transparent); color: var(--text); font-size: 12px; text-transform: none; pointer-events: none; }
+/* While a stroke paints, the notice steps back so what is drawn under it shows. */
+.anim-stage:has(.anim-display.drawing) .anim-stage-notice { opacity: 0.25; }
+.anim-stage-notice[hidden], .anim-stage-notice [hidden] { display: none; }
+.anim-stage-notice button { pointer-events: auto; padding: 2px 0; border: 0; border-bottom: 1px solid var(--accent); color: var(--text); background: transparent; font-size: 12px; white-space: nowrap; }
 .anim-stage-footer { display: flex; align-items: center; gap: 12px; height: 28px; flex-shrink: 0; padding: 0 12px; border-top: 1px dotted var(--line); color: var(--muted); font: 10px var(--mono); }
 .anim-position { white-space: nowrap; text-transform: none; }
 .anim-canvas-status { flex: 1; min-width: 0; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-transform: none; }
@@ -445,6 +458,14 @@ label.anim-property { flex-direction: row; color: var(--text); }
 .anim-choice:hover:not(:disabled) { color: var(--text); background: transparent; }
 .anim-choice[aria-pressed="true"] { color: var(--text); border-bottom-color: var(--accent); }
 .anim-popover input[data-repeat-until] { width: 56px; padding: 4px 2px; font-size: 12px; }
+/* The layer menu: the name, the toggles, then its edits in two columns. */
+.anim-layer-rename { flex-direction: row; align-items: center; gap: 8px; font-size: 11px; white-space: nowrap; }
+.anim-layer-rename input { flex: 1 1 auto; min-width: 0; width: 160px; padding: 4px 2px; font-size: 12px; text-transform: none; }
+.anim-layer-items { display: grid; grid-template-columns: repeat(2, auto); margin: 0 -12px; }
+.anim-choice .ui-icon { flex: none; }
+.anim-layer-tools { display: inline-flex; align-items: center; gap: 0 4px; }
+.anim-light-choices { align-items: center; }
+.anim-light-label { color: var(--muted); font-size: 11px; white-space: nowrap; }
 .anim-popover-action { align-self: flex-start; font-size: 12px; }
 .anim-onion-opacity input { width: 96px; }
 .anim-onion-opacity output { min-width: 4ch; font: 11px var(--mono); }
@@ -471,10 +492,30 @@ label.anim-property { flex-direction: row; color: var(--text); }
 .anim-sheet-ruler { position: sticky; top: 0; z-index: 3; grid-column: 2; grid-row: 1; cursor: ew-resize; border-bottom: 1px dotted var(--line); color: var(--muted); font: 10px var(--mono);
   background: var(--bg) repeating-linear-gradient(to right, var(--line) 0 1px, transparent 1px var(--cell)) left bottom / 100% 5px no-repeat; }
 .anim-sheet-ruler span { position: absolute; left: calc(var(--s) * var(--cell)); top: 2px; padding-left: 3px; pointer-events: none; }
-.anim-sheet-header { z-index: 2; display: flex; align-items: center; gap: 6px; min-width: 0; padding: 0 8px; border-bottom: 1px dotted var(--line); color: var(--muted); font-size: 12px; overflow: hidden; }
+.anim-sheet-header { z-index: 2; display: flex; align-items: center; gap: 0; min-width: 0; padding: 0 4px 0 0; border-bottom: 1px dotted var(--line); color: var(--muted); font-size: 12px; overflow: hidden; }
 .anim-sheet-header .anim-kind { display: inline-flex; flex: none; }
+/* A guide's kind icon is a dashed pen. */
+.anim-kind.guide path { stroke-dasharray: 18 14; }
+/* The kind icon is the reorder grip; the name is a button that activates
+   the layer and, on the active layer, opens its menu. */
+.anim-layer-grip { display: inline-flex; align-items: center; justify-content: center; flex: none; align-self: stretch; width: 22px; }
+.anim-sheet-header:not(:has(select)) { cursor: grab; }
+.anim-sheet-header.moving { background: color-mix(in srgb, var(--accent) 16%, var(--bg)); }
+.anim-sheet-header button.anim-layer-name { flex: 1 1 auto; min-width: 0; align-self: stretch; padding: 0 4px; border: 0; color: inherit; background: transparent; font: inherit; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-transform: none; }
 .anim-layer-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-transform: none; }
-.anim-sheet-header select { width: 100%; min-width: 0; padding: 2px 16px 2px 0; font-size: 12px; text-transform: none; }
+.anim-sheet-header.active { color: var(--text); box-shadow: inset 3px 0 0 var(--accent); }
+/* The active row's name opens its layer menu: a small caret says so. */
+/* It sits in the padding, so a long name's ellipsis never hides it. */
+.anim-sheet-header.active button.anim-layer-name { position: relative; padding-right: 14px; }
+.anim-sheet-header.active button.anim-layer-name::after { content: "▾"; position: absolute; right: 2px; top: 50%; transform: translateY(-50%); font-size: 0.8em; color: var(--muted); }
+/* Hidden on this edge (saved): the row is struck through and its lane shaded. */
+.anim-sheet-header.hidden-here button.anim-layer-name { text-decoration: line-through; font-style: italic; }
+.anim-sheet-lane.hidden-here { background-color: color-mix(in srgb, var(--line) 22%, transparent); }
+.anim-sheet-lane.hidden-here .anim-run { opacity: 0.45; }
+/* The eye and the lock: an open eye and an open lock stay quiet, a closed one shows. */
+#animation-view .anim-sheet-header :is(.anim-layer-toggle, [data-layer-menu]) { width: 24px; min-width: 24px; height: 26px; padding: 4px; border-bottom: 0; }
+#animation-view .anim-sheet-header .anim-layer-toggle[aria-pressed="true"] { color: var(--text); }
+.anim-sheet-header select { flex: 1 1 auto; width: 100%; min-width: 0; padding: 2px 16px 2px 8px; font-size: 12px; text-transform: none; }
 .anim-sheet-lane { position: relative; grid-column: 2; border-bottom: 1px dotted var(--line);
   background: repeating-linear-gradient(to right, transparent 0 calc(var(--cell) - 1px), color-mix(in srgb, var(--line) 45%, transparent) calc(var(--cell) - 1px) var(--cell)); }
 /* A run of equal cels is one block; its number is underlined when the
@@ -493,7 +534,9 @@ label.anim-property { flex-direction: row; color: var(--text); }
 .anim-sheet-selection, .anim-sheet-preview { z-index: 1; left: calc(var(--header) + var(--s) * var(--cell)); width: calc(var(--n) * var(--cell)); top: calc(var(--ruler) + var(--r) * var(--row)); }
 .anim-sheet-selection { height: calc(var(--rn) * var(--row)); border: 2px solid var(--accent); }
 .anim-sheet.held .anim-sheet-selection { background: color-mix(in srgb, var(--accent) 22%, transparent); }
-.anim-sheet-preview { height: var(--row); border: 2px dashed var(--accent); }
+.anim-sheet-preview { height: calc(var(--rn, 1) * var(--row)); border: 2px dashed var(--accent); }
+/* Where a dragged grip would put its layer: a line between two rows. */
+.anim-sheet-row-drop { position: absolute; z-index: 3; pointer-events: none; left: 0; right: 0; height: 3px; top: calc(var(--ruler) + var(--r) * var(--row) - 1px); background: var(--accent); }
 .anim-sheet-drop { z-index: 1; top: var(--ruler); bottom: 0; left: calc(var(--header) + var(--s) * var(--cell) - 1px); width: 3px; background: var(--accent); }
 /* The exposure handle on the right edge of the selected run. */
 .anim-sheet-handle { position: absolute; z-index: 1; left: calc(var(--header) + var(--e) * var(--cell) - var(--handle) / 2); width: var(--handle); top: calc(var(--ruler) + var(--r) * var(--row)); height: var(--row); cursor: ew-resize; touch-action: none; }
@@ -665,6 +708,9 @@ label.anim-property { flex-direction: row; color: var(--text); }
   .anim-preview-range input { width: 120px; }
   .anim-graph-status, .anim-stage-footer, .anim-frame-count, .anim-readout, .anim-document-size, .anim-item-error, .anim-preview-message { font-size: 12px; }
   .anim-stage-footer { height: 44px; padding: 0 4px; }
+  .anim-stage-notice { font-size: 13px; padding: 0 10px; }
+  .anim-stage-notice span { padding: 6px 0; }
+  .anim-stage-notice button { min-height: 44px; font-size: 14px; }
 
   /* Slider thumbs: a larger square on the same hairline track. */
   #animation-view input[type=range] { height: 40px; }
@@ -711,6 +757,11 @@ label.anim-property { flex-direction: row; color: var(--text); }
   /* Dope sheet. */
   #animation-view { grid-template-rows: minmax(200px, 1fr) 8px auto; }
   .anim-sheet-header, .anim-sheet-header select, .anim-popover [role="menuitem"] { font-size: 14px; }
+  /* Finger-sized: the grip 32 px and the eye and the lock 44 px, the row's height. */
+  .anim-layer-grip { width: 30px; }
+  #animation-view .anim-sheet-header :is(.anim-layer-toggle, [data-layer-menu]) { width: 44px; min-width: 44px; height: 44px; padding: 13px; }
+  .anim-layer-rename { font-size: 13px; }
+  .anim-layer-rename input { min-height: 40px; font-size: 16px; }
   .anim-popover [role="menuitem"] { min-height: 44px; padding: 0 16px; }
   .anim-choice, .anim-popover-action { min-height: 44px; font-size: 14px; }
   .anim-onion-opacity input { width: 120px; }

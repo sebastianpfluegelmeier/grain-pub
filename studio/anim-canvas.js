@@ -4,6 +4,15 @@
 // the functions in anim-paint.js and recorded through `session.edit`, one undo
 // step per stroke, so a stroke is painted into the frame as the pointer moves
 // and recorded at pointer up with the copy taken at pointer down.
+//
+// With layers (docs/animation-suite.md 6.3) the stage shows the exact
+// composite of the step, the session's cached one, with guides at 50 % and
+// the light table around the active layer, and the tools paint the active
+// layer's drawing at the step (the frame). A pointer maps through the
+// quantised inverse of the layer's world matrix while it is integral;
+// otherwise the stage shows the layer untransformed and says so. A stroke on
+// an empty cel paints a pending drawing that the composite shows, recorded
+// with the cel as one undo step, or dropped when it stays blank.
 
 import {surface, createStroke, resetStroke, stamp, stampBrush, BRUSH_TYPES, brushType, findCorner, findEdges, stampBlur, stampDisplace, strokeLine, strokeRect,
   strokeEllipse, shapeBox, drawGradient, floodFill, pick, rectFrom, paste, shift, flip, rotate, canRotate, toRGBA, addGhost,
@@ -15,7 +24,10 @@ import {HANDLES, MIN_SCALE, MAX_SCALE, hitRadius, startTransform, transformMatri
   flipTransform, turnTransform} from './anim-handles.js';
 import {createColourPicker} from './anim-colour.js';
 import {poolOrder} from './anim-format.js';
-import {edgeById, celsOf, blankFrame, tweenSpan, tweenEdge} from './anim-model.js';
+import {edgeById, celsOf, blankFrame, tweenSpan, tweenEdge, graphOfEdge, graphIdOf, layerById, layerLabel} from './anim-model.js';
+import {drawingUses, makeUnique} from './anim-cels.js';
+import {compositeOf} from './anim-composite.js';
+import {worldMatrix} from './anim-motion.js';
 import {icon} from './icons.js';
 
 export const ZOOM_MIN = 0.1;
@@ -93,7 +105,7 @@ export const TOOLS = [
     hint: 'Drag to push pixels along the stroke; the push fades towards the brush edge.'},
   {id: 'replace', group: 'retouch', label: 'Replace colour', icon: 'paint-roller', kind: 'replace', options: ['tolerance', 'replace-scope', 'lock'],
     hint: 'Tap a colour: the pixels within the tolerance become the first colour.'},
-  {id: 'eyedropper', group: 'frame', label: 'Eyedropper', key: 'I', icon: 'eyedropper', kind: 'pick', options: []},
+  {id: 'eyedropper', group: 'frame', label: 'Eyedropper', key: 'I', icon: 'eyedropper', kind: 'pick', options: ['sample']},
   {id: 'select', group: 'frame', label: 'Rectangle select', key: 'M', icon: 'selection', kind: 'select', options: SELECTION_OPTIONS},
   {id: 'lasso', group: 'frame', label: 'Lasso', key: 'Q', icon: 'lasso', kind: 'lasso', options: ['lasso', ...SELECTION_OPTIONS]},
   {id: 'wand', group: 'frame', label: 'Magic wand', key: 'W', icon: 'magic-wand', kind: 'wand', options: ['tolerance', 'contiguous', ...SELECTION_OPTIONS]},
@@ -104,6 +116,18 @@ export const TOOLS = [
 // Tools that act where a tap lands. A finger waits for its release, so a
 // second finger can still pan.
 const TAP_KINDS = new Set(['fill', 'wand', 'replace']);
+// Tools that start the drawing of an empty cel (6.3); the selection tools
+// work on an empty cel as on a blank drawing, the others need a drawing.
+const CREATING_KINDS = new Set(['stroke', 'drag', 'fill']);
+const EMPTY_KINDS = new Set([...CREATING_KINDS, 'select', 'lasso', 'pick']);
+// The eyedropper takes the colour of the active layer's drawing, or of all
+// layers as the animation shows them (6.3).
+export const SAMPLES = ['layer', 'all'];
+const IDENTITY = [1, 0, 0, 1, 0, 0];
+const isIdentityMatrix = m => m.every((value, index) => value === IDENTITY[index]);
+// One untinted item at full strength through the identity: the stage draws
+// that drawing itself, as S13.4 does, so one layer paints as fast as before.
+const plainItem = entry => entry?.[0] === 'item' && entry[8] === 255 && entry[9] === null && IDENTITY.every((value, index) => entry[2 + index] === value);
 // How close, in screen pixels, a tap must come to the first corner of a
 // polygon lasso to close it: a fine pointer, and a finger.
 const CLOSE_REACH = {fine: 10, coarse: 22};
@@ -222,6 +246,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       <div class="anim-stage" data-stage>
         <canvas class="anim-display" tabindex="0" role="application" aria-label="Drawing canvas. B pen, E eraser, L line, R rectangle, U ellipse, G fill, I eyedropper, M select, Q lasso, W magic wand, T transform selection. Right-click erases, Alt-click takes a colour, Shift adds to a selection and Alt subtracts, hold Space and drag to pan."></canvas>
         <p class="anim-stage-empty" hidden></p>
+        <p class="anim-stage-notice" data-stage-notice role="status" hidden><span data-notice-text></span><button type="button" data-make-unique hidden title="Give this hold its own copy of the drawing">Make unique</button></p>
       </div>
       <div class="anim-stage-footer">
         <span class="anim-history" role="group" aria-label="History">
@@ -241,7 +266,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     <div class="anim-colour-panel" data-colour></div>`;
   const $ = selector => parent.querySelector(selector);
   const display = $('.anim-display'), stage = $('[data-stage]'), emptyLine = $('.anim-stage-empty');
-  const statusLine = $('.anim-canvas-status'), positionLine = $('[data-position]');
+  const statusLine = $('.anim-canvas-status'), positionLine = $('[data-position]'), notice = $('[data-stage-notice]');
 
   let toolId = 'pen', previousTool = 'pen';
   const brush = {size: 1, shape: 'square', opacity: 1, pressure: 'off', density: 50, modes: {colour: 'fixed', alpha: 'fixed'}, seed: null,
@@ -275,6 +300,8 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     // Transform selection: rotation in steps of 15°, and corners that scale
     // width and height separately.
     snapAngle: false, freeScale: false,
+    // The eyedropper's Sample: the active layer or all layers (SAMPLES).
+    sample: 'layer',
   };
   const mirror = {x: false, y: false};
   let antPhase = 0, antsTimer = null, outlineCache = {mask: null, segments: []};
@@ -310,20 +337,120 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
 
   const doc = () => session.doc;
   const tool = () => toolById(toolId);
-  // The frame on show: the preview's while one runs, else the selected frame.
-  // A preview frame of null is the empty output of a resting machine.
+  // The frame on show: the preview's while one runs, else the active
+  // layer's drawing at the selected step (session.frame.id, 6.4), which is
+  // null on an empty cel. A preview frame of null is the empty output of a
+  // resting machine.
   const frameId = () => preview ? preview.frame : session.frame?.id ?? null;
   const previewEmpty = () => Boolean(preview) && (preview.frame === null || !doc()?.pixels.has(preview.frame));
-  const editable = () => Boolean(doc()) && !session.readOnly && !preview && frameId() !== null && doc().pixels.has(frameId());
+  // An edge's step is on show and the document may change.
+  const ready = () => Boolean(doc()) && !session.readOnly && !preview && Boolean(session.frame);
+  // The drawing a tool changes: the frame, when it exists.
+  const drawingOnShow = () => { const id = frameId();return id !== null && doc()?.pixels.has(id) ? id : null; };
+  // The frame exists and its layer takes paint (6.3: not locked, not hidden
+  // on this edge, a drawing layer).
+  const editable = () => ready() && drawingOnShow() !== null && !session.paintRefusal();
+  // A stroke can start: on the frame, or on an empty cel of a layer that takes paint.
+  const paintable = () => ready() && !session.paintRefusal();
+  // A paste goes into the frame, or starts the drawing of an empty cel.
+  const canPaste = () => Boolean(clipboard) && (editable() || (paintable() && drawingOnShow() === null));
   const surfaceOf = id => { const d = doc(), data = d?.pixels.get(id);return data ? surface(d.format, d.width, d.height, data) : null; };
   function message(value = '') { statusLine.textContent = value; }
+
+  // Layers on the stage (6.3) -------------------------------------------------------
+
+  // How the stage maps the active layer, worked out once per document
+  // version, step, layer and parameters: 'identity'; 'mapped' while every
+  // entry of its world matrix W(L) is an integer (whole-pixel moves, flips,
+  // quarter turns) and its quantised inverse is valid, where the pointer
+  // maps through the inverse and the overlays through W(L); otherwise
+  // 'untransformed', where the stage shows the layer alone at identity.
+  let docVersion = 0, stageMemo = {key: null, value: null};
+  const IDENTITY_STAGE = Object.freeze({kind: 'identity'});
+  function stageMode() {
+    const d = doc(), f = session.frame;
+    if (!d || !f || preview) return IDENTITY_STAGE;
+    const graph = graphOfEdge(d, f.edge), layer = graph && layerById(graph, f.layer);
+    if (!layer) return IDENTITY_STAGE;
+    const parameters = session.graphParameters?.(graphIdOf(d, graph)) ?? {};
+    const key = `${docVersion}|${f.edge}|${f.index}|${f.layer}|${JSON.stringify(Object.entries(parameters))}`;
+    if (stageMemo.key === key) return stageMemo.value;
+    const matrix = worldMatrix(d, graph, layer, edgeById(d, f.edge), f.index, parameters), inverse = quantizedInverse(matrix);
+    const value = isIdentityMatrix(matrix) ? IDENTITY_STAGE : inverse && matrix.every(Number.isInteger) ? {kind: 'mapped', matrix, inverse}
+      : {kind: 'untransformed', label: layerLabel(graph, layer)};
+    stageMemo = {key, value};
+    return value;
+  }
+  // Every run of each drawing in the file, kept for the document version.
+  let usesMemo = {version: -1, map: null};
+  function places(id) {
+    if (usesMemo.version !== docVersion) usesMemo = {version: docVersion, map: drawingUses(doc())};
+    return Math.max(0, (usesMemo.map.get(id)?.length ?? 1) - 1);
+  }
+  // What the stage says about the active layer (6.3): that it is drawn
+  // untransformed, why it takes no paint, or that its drawing is shown at
+  // other places too, with Make unique. Shown over the stage's top edge.
+  function renderNotice() {
+    const parts = [];
+    let shared = false;
+    if (ready()) {
+      const mode = stageMode(), refused = session.paintRefusal(), id = drawingOnShow();
+      if (mode.kind === 'untransformed') parts.push(`Drawing ${mode.label} untransformed: it is rotated or scaled at this step.`);
+      if (refused) parts.push(refused);
+      else if (id !== null && session.frame.layer !== null) {
+        const count = places(id);
+        if (count > 0) { parts.push(`This drawing is also shown at ${count} other place${count === 1 ? '' : 's'}.`);shared = true; }
+      }
+    }
+    const text = parts.join(' ');
+    if (notice.querySelector('[data-notice-text]').textContent !== text) notice.querySelector('[data-notice-text]').textContent = text;
+    notice.hidden = !text;
+    notice.querySelector('[data-make-unique]').hidden = !shared;
+  }
+  // Make unique from the notice: the run at the step gets its own copy.
+  function uniqueHere() {
+    const f = session.frame;
+    if (!f || !editable()) return;
+    onInteract();
+    try {
+      const edit = makeUnique(doc(), f.edge, f.index, {layer: f.layer});
+      session.edit(edit.change, edit);
+      message('');
+    } catch (error) { message(error.message || String(error)); }
+  }
+  // The stage's picture: the composite with the active layer as it is being
+  // painted. A pending transform is drawn into a copy of the document's
+  // pixels; one plain item is drawn as it is.
+  function stagePixels() {
+    const d = doc(), f = floatPending() ? currentFloat() : null;
+    if (previewEmpty()) return blankSurface(d);
+    if (preview) return surfaceOf(frameId());
+    const floating = f ? surface(d.format, d.width, d.height, floatView(f).data) : null;
+    if (stageMode().kind === 'untransformed') {
+      const id = session.pending?.id ?? drawingOnShow();
+      return floating ?? (id !== null ? surfaceOf(id) : null) ?? blankSurface(d);
+    }
+    const entries = session.compositeEntries({stage: true}) ?? [];
+    if (entries.length === 1 && plainItem(entries[0])) {
+      if (floating && f.id === entries[0][1]) return floating;
+      return surfaceOf(entries[0][1]) ?? blankSurface(d);
+    }
+    if (!entries.length) return blankSurface(d);
+    if (floating) return compositeOf({...d, pixels: new Map(d.pixels).set(f.id, floating.data)}, entries);
+    return session.composite({stage: true}) ?? blankSurface(d);
+  }
+  // A gesture that paints in place tells the session as it goes, so the
+  // composites that draw its drawings are made again.
+  function touched(g) {
+    if (g?.entries?.length) session.painted(g.entries.map(entry => entry.id));
+  }
 
   // Edits ---------------------------------------------------------------------------
 
   // The frames an operation reaches: the selected frame first, then the
   // others of the scope, as [{id, weight}] with each id once.
   function targets() {
-    const d = doc(), f = session.frame, edge = f && edgeById(d, f.edge), cels = edge && celsOf(edge);
+    const d = doc(), f = session.frame, edge = f && edgeById(d, f.edge), cels = edge && celsOf(edge, f.layer);
     if (!cels) return [];
     const list = new Map();
     for (const {index, weight} of paintTargets(edge.steps, f.index, {scope: scope.kind, radius: scope.radius, fade: scope.fade})) {
@@ -356,19 +483,36 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     return editFrames([id], change);
   }
   // A gesture that painted into its frames as the pointer moved is recorded
-  // once, at its end, with the copies taken when it started.
+  // once, at its end, with the copies taken when it started: one undo step
+  // scoped to no edge (6.4). One that painted a pending drawing on an empty
+  // cel records the drawing and the cel, or nothing when it stayed blank.
   function commitInPlace(g) {
+    if (g.pending) { commitPending();return; }
     const entries = g.entries.filter(entry => doc()?.pixels.get(entry.id) === entry.data);
     if (!entries.length) return;
     try {
-      if (session.edit(() => {}, {frames: entries.map(entry => entry.id), before: new Map(entries.map(entry => [entry.id, entry.base])), edge: g.edge}) !== undefined) paintVersion++;
+      if (session.commitInPlace(entries, {edge: g.edge}) !== undefined) paintVersion++;
     } catch (error) {
       for (const entry of entries) entry.data.set(entry.base);
+      session.painted(entries.map(entry => entry.id));
+      message(error.message || String(error));
+    }
+  }
+  function commitPending() {
+    const pending = session.pending;
+    if (!pending) return;
+    try {
+      if (session.commitCel() !== undefined) paintVersion++;
+    } catch (error) {
+      // Nothing was recorded, so the drawing shows nowhere: it goes.
+      if (!poolOrder(doc()).includes(pending.id)) doc().pixels.delete(pending.id);
       message(error.message || String(error));
     }
   }
   function restoreInPlace(g) {
+    if (g.pending) { session.cancelCel();return; }
     for (const entry of g.entries) if (entry.base && doc()?.pixels.get(entry.id) === entry.data) entry.data.set(entry.base);
+    touched(g);
   }
 
   // Rendering -----------------------------------------------------------------------
@@ -430,16 +574,17 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     if (!blank || blank.format !== d.format || blank.width !== d.width || blank.height !== d.height) blank = surface(d.format, d.width, d.height, blankFrame(d));
     return blank;
   }
+  // A moved float shows the frame as Apply would leave it (stagePixels).
   function refreshFrame() {
-    // A moved float shows the frame as Apply would leave it.
-    const d = doc(), f = floatPending() ? currentFloat() : null;
-    const s = previewEmpty() ? d && blankSurface(d) : f ? surface(d.format, d.width, d.height, floatView(f).data) : surfaceOf(frameId());
+    const d = doc(), s = d && stagePixels();
     if (!d || !s || !ensureBuffers(d)) return;
     toRGBA(s, frameImage.data);
     frameContext.putImageData(frameImage, 0, 0);
   }
+  // The onion's ghosts are the active layer's drawings, drawn as the layer
+  // is (in the layer's space when it is mapped), on an empty cel too.
   function currentGhosts() {
-    if (preview || !doc() || frameId() === null) return [];
+    if (preview || !doc() || !session.frame) return [];
     // A one-frame loop is its own neighbour; a ghost of the frame on show
     // would only tint it.
     const id = frameId();
@@ -527,8 +672,9 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     drawPending = false;
     clearTimeout(drawFallback);
     if (destroyed) return;
-    const d = doc(), id = frameId();
+    const d = doc();
     renderChrome();
+    renderNotice();
     measure();
     if (d && autoFit) fitView();
     else if (d) keepInView();
@@ -540,10 +686,18 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
-    if (!d || (!previewEmpty() && (id === null || !d.pixels.has(id)))) return;
+    if (!d || (preview ? !previewEmpty() && !d.pixels.has(frameId()) : !session.frame)) return;
     refreshFrame();
     const list = currentGhosts(), hasGhosts = refreshGhosts(list);
     const {x, y, k} = view, w = d.width * k, h = d.height * k;
+    // A mapped layer's drawing space is drawn through W(L): what is drawn in
+    // it afterwards (ghosts, mirror axes, the selection, the footprint and
+    // the handles) lands where the composite shows the layer's pixels.
+    const mapped = stageMode().kind === 'mapped' ? stageMode().matrix : null;
+    const layerSpace = () => {
+      ctx.save();
+      if (mapped) { ctx.translate(x, y);ctx.scale(k, k);ctx.transform(mapped[0], mapped[2], mapped[1], mapped[3], mapped[4], mapped[5]);ctx.scale(1 / k, 1 / k);ctx.translate(-x, -y); }
+    };
     ctx.imageSmoothingEnabled = false;
     // A checkerboard of fixed screen size under transparent pixels, aligned
     // with the frame's corner.
@@ -556,9 +710,9 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     // A Field is opaque everywhere, so its ghosts go over the frame; in the
     // other formats they show through the transparent parts, under it.
     const ghostsOnTop = d.format === 'field';
-    if (hasGhosts && !ghostsOnTop) drawPixels(ctx, ghostCanvas, x, y, w, h, k * dpr);
+    if (hasGhosts && !ghostsOnTop) { layerSpace();drawPixels(ctx, ghostCanvas, x, y, w, h, k * dpr);ctx.restore(); }
     drawPixels(ctx, frameCanvas, x, y, w, h, k * dpr);
-    if (hasGhosts && ghostsOnTop) { ctx.globalAlpha = 0.8;drawPixels(ctx, ghostCanvas, x, y, w, h, k * dpr);ctx.globalAlpha = 1; }
+    if (hasGhosts && ghostsOnTop) { layerSpace();ctx.globalAlpha = 0.8;drawPixels(ctx, ghostCanvas, x, y, w, h, k * dpr);ctx.globalAlpha = 1;ctx.restore(); }
     const hairline = 1 / dpr;
     if (k >= GRID_SCALE) {
       ctx.fillStyle = token('--anim-grid', 'rgba(128, 128, 128, 0.35)');
@@ -580,6 +734,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       }
       if (guides.centre) { ctx.fillStyle = token('--anim-centre', 'rgb(214, 51, 132)');vertical(d.width / 2);horizontal(d.height / 2); }
     }
+    layerSpace();
     if (!preview && (mirror.x || mirror.y)) {
       // The mirror axes, dashed so they differ from the centre lines.
       ctx.save();
@@ -607,12 +762,12 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       pathOverlay(ctx, corners, false, corners);
     }
     const marked = snapMark && snapActive();
-    if (hover && !sizing && !gesture?.type?.match?.(/pan|marquee|move/) && editable() && !(marked && tool().box) && !['lasso', 'transform'].includes(tool().kind)) {
+    if (hover && !sizing && !gesture?.type?.match?.(/pan|marquee|move/) && paintable() && !(marked && tool().box) && !['lasso', 'transform'].includes(tool().kind)) {
       const t = tool();
       const cells = t.kind === 'stroke' || (t.kind === 'drag' && t.id === 'line') ? footprint(brushSize(), shapeOf(t)) : footprint(1);
       outline(ctx, footprintEdges(cells, hover.x, hover.y), false);
     }
-    if (sizing && editable()) outline(ctx, footprintEdges(footprint(brushSize(), shapeOf(tool())), Math.floor((width / 2 - x) / k), Math.floor((height / 2 - y) / k)), false);
+    if (sizing && paintable()) outline(ctx, footprintEdges(footprint(brushSize(), shapeOf(tool())), Math.floor((width / 2 - x) / k), Math.floor((height / 2 - y) / k)), false);
     if (marked && !sizing) {
       // A cross in a circle on the target the shape snaps to.
       const mx = x + snapMark.x * k, my = y + snapMark.y * k;
@@ -622,6 +777,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       ctx.lineWidth = 3.5;ctx.strokeStyle = '#121210';ctx.stroke();
       ctx.lineWidth = 1.5;ctx.strokeStyle = '#f4f2e8';ctx.stroke();
     }
+    ctx.restore();
     if (ants) marchAnts();
   }
   // The outline of a selection mask, kept for the mask it was made from:
@@ -732,12 +888,15 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
 
   let renderedOptions = '', renderedTool = null;
   function renderChrome() {
-    const d = doc(), id = frameId(), canEdit = editable();
+    const d = doc(), canEdit = editable(), shown = Boolean(preview) || Boolean(session.frame);
     // The preview hides the tools and the colour panel; the stage takes their room.
     parent.classList.toggle('previewing', Boolean(preview));
+    display.classList.toggle('drawing', ['stroke', 'drag', 'move', 'shift'].includes(gesture?.type));
+    // A tool can be chosen whenever a step is on show; a layer that takes
+    // no paint says why when it is pressed (renderNotice).
     for (const button of parent.querySelectorAll('[data-tool]')) {
       button.setAttribute('aria-pressed', String(button.dataset.tool === toolId));
-      button.disabled = !canEdit;
+      button.disabled = !ready();
     }
     for (const button of parent.querySelectorAll('[data-transform]')) button.disabled = !canEdit || (button.dataset.transform === 'rotate' && !canRotate(d));
     const rotateButton = $('[data-transform="rotate"]');
@@ -754,9 +913,9 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     let empty = '';
     if (!d) empty = '';
     else if (!d.edges.length) empty = 'Add states and an edge in the graph, then draw its frames here.';
-    else if (id === null && !preview) empty = 'Select an edge in the graph to draw its frames.';
+    else if (!shown) empty = 'Select an edge in the graph to draw its frames.';
     emptyLine.textContent = empty;emptyLine.hidden = !empty;
-    display.hidden = !d || (id === null && !preview);
+    display.hidden = !d || !shown;
     renderOptions();
   }
   // The options bar is rebuilt only when the tool, the format or the scope
@@ -767,7 +926,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     const shown = option => !(option === 'size' && t.box && settings.shapeFill[t.id] !== 'outline') && !(option === 'lock' && d?.format === 'field');
     const options = (preview || !d ? [] : type?.density ? [...t.options, 'density'] : t.options).filter(shown);
     const f = options.includes('transform') ? currentFloat() : null;
-    const key = [t.id, options.join(), Boolean(selection), Boolean(clipboard), editable(), d?.format, scope.kind, Boolean(preview), session.frame?.count,
+    const key = [t.id, options.join(), Boolean(selection), Boolean(clipboard), editable(), canPaste(), d?.format, scope.kind, Boolean(preview), session.frame?.count,
       settings.lasso, polygon ? polygon.points.length >= 3 : 'none', Boolean(f)].join(':');
     const host = $('[data-options]');
     if (key !== renderedOptions) {
@@ -776,6 +935,9 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       // can be set up before an edge is selected. What acts on a frame is off.
       const disabled = editable() ? '' : 'disabled';
       const parts = [];
+      if (options.includes('sample')) {
+        parts.push(`<span class="anim-option anim-choices" role="group" aria-label="Sample"><button data-sample="layer" title="Take the colour of the active layer's drawing">Layer</button><button data-sample="all" title="Take the colour the animation shows here, all layers together">All layers</button></span>`);
+      }
       if (options.includes('lasso')) {
         parts.push(`<span class="anim-option anim-choices" role="group" aria-label="Lasso shape"><button data-lasso="free" title="Draw around the pixels to select">Freehand</button><button data-lasso="polygon" title="Tap the corners of a polygon">Polygon</button></span>`);
         if (polygon) parts.push(`<span class="anim-option anim-actions"><button data-polygon="done" title="Close the polygon and select inside it (Enter)" ${polygon.points.length >= 3 ? '' : 'disabled'}>Done</button><button data-polygon="cancel" title="Drop the polygon (Escape)">Cancel</button></span>`);
@@ -803,7 +965,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
         parts.push(`<span class="anim-option anim-actions">
           <button data-copy title="Copy the selection (${shortcut('C')})" ${selection && editable() ? '' : 'disabled'}>Copy</button>
           <button data-cut title="Cut the selection (${shortcut('X')})" ${selection && editable() ? '' : 'disabled'}>Cut</button>
-          <button data-paste title="Paste into this frame (${shortcut('V')})" ${clipboard && editable() ? '' : 'disabled'}>Paste</button>
+          <button data-paste title="Paste into this frame (${shortcut('V')})" ${canPaste() ? '' : 'disabled'}>Paste</button>
           <button data-clear title="Clear the selected pixels (Delete)" ${selection && editable() ? '' : 'disabled'}>Clear</button>
         </span>`);
       }
@@ -843,6 +1005,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     }
     const pressed = (selector, on) => { for (const button of host.querySelectorAll(selector)) button.setAttribute('aria-pressed', String(on(button.dataset))); };
     pressed('[data-lasso]', data => data.lasso === settings.lasso);
+    pressed('[data-sample]', data => data.sample === settings.sample);
     pressed('[data-shape-fill]', data => data.shapeFill === settings.shapeFill[t.id]);
     pressed('[data-contiguous]', data => (data.contiguous === 'true') === settings.contiguous[t.id]);
     pressed('[data-replace-scope]', data => data.replaceScope === settings.replaceScope);
@@ -973,6 +1136,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     for (const id of Object.keys(settings.shapeFill)) if (['filled', 'outline'].includes(next.shapeFill?.[id])) settings.shapeFill[id] = next.shapeFill[id];
     if (['free', 'polygon'].includes(next.lasso) && next.lasso !== settings.lasso) { settings.lasso = next.lasso;polygon = null; }
     if (REPLACE_SCOPES.includes(next.replaceScope)) settings.replaceScope = next.replaceScope;
+    if (SAMPLES.includes(next.sample)) settings.sample = next.sample;
     for (const name of ['constrain', 'fromCentre', 'lockAlpha', 'pixelPerfect', 'snapAngle', 'freeScale']) if (next[name] !== undefined) settings[name] = Boolean(next[name]);
     renderOptions();requestDraw();
   }
@@ -1275,8 +1439,13 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     // Studio's View zoom scales the page, so client pixels are converted back to canvas pixels.
     const scale = rect.width > 0 && display.clientWidth > 0 ? display.clientWidth / rect.width : 1;
     const sx = (event.clientX - rect.left) * scale, sy = (event.clientY - rect.top) * scale;
-    const fx = (sx - view.x) / view.k, fy = (sy - view.y) / view.k;
-    return {sx, sy, fx, fy, x: Math.floor(fx), y: Math.floor(fy)};
+    const cx = (sx - view.x) / view.k, cy = (sy - view.y) / view.k;
+    // fx and fy are in the active layer's drawing; cx and cy on the canvas.
+    // A mapped layer goes through the quantised inverse, as S6 samples, so
+    // floor(fx) is the drawing pixel the composite shows at the pointer.
+    const m = stageMode().kind === 'mapped' ? stageMode().inverse : null;
+    const fx = m ? m[0] * cx + m[1] * cy + m[4] : cx, fy = m ? m[2] * cx + m[3] * cy + m[5] : cy;
+    return {sx, sy, fx, fy, x: Math.floor(fx), y: Math.floor(fy), cx: Math.floor(cx), cy: Math.floor(cy)};
   }
   function setGuides(patch) {
     guides = normalizeGuides({...guides, ...patch});
@@ -1286,7 +1455,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   }
   // Constrain and From centre reshape the box from the pointer, so a shape using them does not snap.
   const boxOptions = () => Boolean(tool().box) && (settings.constrain || settings.fromCentre);
-  const snapActive = () => (guides.snap || guides.corners) && tool().kind === 'drag' && editable() && !boxOptions();
+  const snapActive = () => (guides.snap || guides.corners) && tool().kind === 'drag' && paintable() && !boxOptions();
   // What is drawn near the pointer to snap to, when corner snapping is on,
   // as {x, y} on pixel edges; an axis without a target is null. A corner
   // gives both. Without one, a straight edge under the pointer gives the
@@ -1390,8 +1559,12 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     return {clientX: event.clientX, clientY: event.clientY, button: event.button === 2 ? 2 : event.button === 1 ? 1 : 0, pointerId: event.pointerId,
       pointerType: event.pointerType || 'mouse', altKey: event.altKey, shiftKey: event.shiftKey, pressure: event.pressure};
   }
+  // The eyedropper: the active layer's drawing under the pointer, or with
+  // Sample: All layers the exact composite (S12) at that canvas pixel.
   function pickAt(p) {
-    const colour = pick(surfaceOf(frameId()), p.x, p.y);
+    const all = settings.sample === 'all' && !preview;
+    const source = all ? session.composite() : surfaceOf(drawingOnShow() ?? frameId());
+    const colour = source && pick(source, all ? p.cx : p.x, all ? p.cy : p.y);
     if (!colour) return false;
     picker.set(colour);picker.refresh();
     message(`Took ${doc().format === 'field' ? `value ${decodeValue(colour[0]).toFixed(3)} (byte ${colour[0]})` : toHex(colour)}`);
@@ -1407,15 +1580,28 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       gesture = {type: 'pan', pointerId: event.pointerId, pointerType: event.pointerType, origin: p, view: {...view}};
       return true;
     }
-    if (!editable()) return false;
+    if (!ready()) return false;
     if (event.pointerType === 'mouse' && event.button !== 0 && event.button !== 2) return false;
-    const t = tool(), id = frameId(), s = surfaceOf(id), edge = session.frame?.edge;
-    const base = {pointerId: event.pointerId, pointerType: event.pointerType, id, edge, data: s.data, entries: []};
+    const t = tool(), edge = session.frame.edge;
     if (event.altKey && t.paint) { pickAt(p);requestDraw();return false; }
     const erase = Boolean(t.erase) || event.button === 2;
     if (erase && t.noErase) return false;
     if (t.kind === 'action') return false;
+    // The eyedropper takes colours from any layer; the other tools need a
+    // layer that takes paint (6.3), and most of them a drawing.
+    const refused = t.kind === 'pick' ? null : session.paintRefusal();
+    if (refused) { message(refused);requestDraw();return false; }
+    let id = drawingOnShow(), pending = null;
+    if (id === null && !EMPTY_KINDS.has(t.kind)) { message('This cel is empty: draw something on it first.');requestDraw();return false; }
     onInteract();
+    // A stroke, a shape or a fill on an empty cel paints a new drawing that
+    // the stage shows in its place; the end of the gesture records both.
+    if (id === null && CREATING_KINDS.has(t.kind)) {
+      try { pending = session.beginCel(); } catch (error) { message(error.message || String(error));return false; }
+      id = pending.id;
+    }
+    const s = id === null ? blankSurface(doc()) : surfaceOf(id);
+    const base = {pointerId: event.pointerId, pointerType: event.pointerType, id, edge, data: id === null ? null : s.data, entries: [], pending};
     const seed = brush.seed ?? Math.floor(Math.random() * 0x100000000);
     const modes = doc().format === 'field' ? {colour: brush.modes.colour} : brush.modes;
     // The selection and lock transparency limit every stroke. The lock keeps
@@ -1428,7 +1614,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       pixelPerfect: t.id === 'pen' && settings.pixelPerfect};
     // One stroke per frame of the scope, each with its own copy of the frame
     // from before the stroke and its weight; they are recorded together.
-    const strokes = () => targets().map((target, index) => {
+    const strokes = () => (pending ? [{id, weight: 1}] : targets()).map((target, index) => {
       const surf = surfaceOf(target.id), stroke = createStroke(surf, {...options, weight: target.weight, seed: seed + index * 7919});
       return {id: target.id, data: surf.data, base: stroke.base, stroke};
     });
@@ -1439,14 +1625,19 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
         stampFn(entry.stroke, p.x, p.y, point.size, point.strength);
       }
       gesture = {...base, type: 'stroke', entries, base: entries[0].base, last: point, path: [point]};
+      touched(gesture);
     } else if (t.kind === 'drag') {
       const entries = strokes(), ends = shapeEnds({...p, pressed: true});
       for (const entry of entries) drawShape(t, entry.stroke, ends.from, ends.to);
       gesture = {...base, type: 'drag', entries, base: entries[0].base, ends, from: ends.from, to: ends.to};
       snapMark = ends.mark;
+      touched(gesture);
     } else if (t.kind === 'fill') {
-      if (inside(s, p.x, p.y)) {
-        const fill = {colour: options.colour, erase, tolerance: settings.tolerance.fill, contiguous: settings.contiguous.fill, mask, lockAlpha};
+      const fill = {colour: options.colour, erase, tolerance: settings.tolerance.fill, contiguous: settings.contiguous.fill, mask, lockAlpha};
+      if (pending) {
+        if (inside(s, p.x, p.y)) floodFill(s, p.x, p.y, {...fill, opacity: brush.opacity});
+        commitPending();
+      } else if (inside(s, p.x, p.y)) {
         editFrames(targets().map(target => target.id), (target, weight) => floodFill(target, p.x, p.y, {...fill, opacity: brush.opacity * weight}) || undefined);
       }
       requestDraw();
@@ -1465,10 +1656,11 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     } else if (t.kind === 'select') {
       // A press inside the selection moves its pixels; elsewhere, or while
       // adding or subtracting, it draws a rectangle.
-      const mode = modeOf(event), within = mask && inside(s, p.x, p.y) && mask[p.y * s.width + p.x] && mode === 'replace';
-      const entry = {id, data: s.data, base: s.data.slice()};
-      if (within) gesture = {...base, type: 'move', entries: [entry], base: entry.base, from: p, mask, shown: mask};
-      else gesture = {...base, type: 'marquee', from: p, rect: rectFrom(s, p, p), moved: false, mode};
+      const mode = modeOf(event), within = id !== null && mask && inside(s, p.x, p.y) && mask[p.y * s.width + p.x] && mode === 'replace';
+      if (within) {
+        const entry = {id, data: s.data, base: s.data.slice()};
+        gesture = {...base, type: 'move', entries: [entry], base: entry.base, from: p, mask, shown: mask};
+      } else gesture = {...base, type: 'marquee', from: p, rect: rectFrom(s, p, p), moved: false, mode};
     } else if (t.kind === 'lasso') {
       if (settings.lasso === 'polygon') gesture = {...base, type: 'corner', point: cornerOf(p), mode: modeOf(event)};
       else gesture = {...base, type: 'lasso', points: [{x: p.fx, y: p.fy}], mode: modeOf(event)};
@@ -1537,6 +1729,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     } else if (g.type === 'shift' && g.delta) {
       for (const entry of g.entries) if (doc().pixels.get(entry.id) === entry.data) shift(surfaceOf(entry.id), g.delta.x, g.delta.y, entry.base);
     } else if (g.type === 'handle') renderOptions();
+    if (['stroke', 'drag', 'move', 'shift'].includes(g.type)) touched(g);
     requestDraw();
   }
   // With 'along stroke' values the colour of every pixel depends on where the
@@ -1574,7 +1767,8 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     else if (g.type === 'pick' && tool().kind === 'pick') setTool(previousTool);
     requestDraw();renderOptions();
   }
-  // Drops the gesture and puts the frame back as it was at pointer down.
+  // Drops the gesture and puts the frame back as it was at pointer down; a
+  // drawing begun on an empty cel goes.
   function cancelGesture() {
     const g = gesture;
     if (!g) return false;
@@ -1582,7 +1776,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     release(g.pointerId);
     if (g.type === 'pan') view = g.view;
     else if (g.type === 'handle') { g.float.t = g.before;renderOptions(); }
-    else restoreInPlace(g);
+    else if (g.entries) restoreInPlace(g);
     requestDraw();
     return true;
   }
@@ -1834,6 +2028,8 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     else if (button.dataset.mirror) setMirror({[button.dataset.mirror]: !mirror[button.dataset.mirror]});
     else if (button.dataset.shape) { brush.shape = button.dataset.shape;renderOptions();requestDraw(); }
     else if (button.dataset.lasso) setToolOptions({lasso: button.dataset.lasso});
+    else if (button.dataset.sample) setToolOptions({sample: button.dataset.sample});
+    else if (button.matches('[data-make-unique]')) uniqueHere();
     else if (button.dataset.polygon) { if (button.dataset.polygon === 'done') closePolygon();else cancelPolygon(); }
     else if (button.dataset.shapeFill) setToolOptions({shapeFill: {[toolId]: button.dataset.shapeFill}});
     else if (button.dataset.contiguous) setToolOptions({contiguous: {[toolId]: button.dataset.contiguous === 'true'}});
@@ -1923,8 +2119,8 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     settleFloat();
     try {
       // With a selection only its pixels are tweened; the rest of each frame stays.
-      const span = tweenSpan(doc(), f.edge, f.index), mask = currentMask(), how = TWEEN_MODES.includes(mode) ? mode : tweenMode;
-      session.edit(d => tweenEdge(d, f.edge, f.index, how, {mask}), {frames: span.ids, edge: f.edge});
+      const span = tweenSpan(doc(), f.edge, f.index, {layer: f.layer}), mask = currentMask(), how = TWEEN_MODES.includes(mode) ? mode : tweenMode;
+      session.edit(d => tweenEdge(d, f.edge, f.index, how, {mask, layer: f.layer}), {frames: span.ids, edge: f.edge});
       paintVersion++;
       message(`Tweened ${span.ids.length} drawing${span.ids.length === 1 ? '' : 's'}`);
       requestDraw();
@@ -1962,12 +2158,16 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   // into the selected pixels only, and selects the pasted pixels so they can
   // be moved at once.
   function pasteClipboard() {
-    if (!editable() || !clipboard) return false;
+    if (!canPaste()) return false;
     onInteract();
     settleFloat();
     const d = doc(), mask = currentMask(), bounds = mask && maskBounds(mask, d.width), clip = clipboard;
     const x = bounds?.x ?? 0, y = bounds?.y ?? 0;
-    editFrame(frameId(), s => { paste(s, clip, x, y, mask); });
+    // On an empty cel the paste is the cel's new drawing, one undo step.
+    if (drawingOnShow() === null) {
+      try { const pending = session.beginCel();paste(surfaceOf(pending.id), clip, x, y, mask); } catch (error) { message(error.message || String(error));return false; }
+      commitPending();
+    } else editFrame(frameId(), s => { paste(s, clip, x, y, mask); });
     const pasted = pastedMask(d.width, d.height, clip, x, y);
     if (mask) for (let index = 0; index < pasted.length; index++) if (!mask[index]) pasted[index] = 0;
     if (pasted.some(Boolean)) { setMask(pasted);if (toolId !== 'select') setTool('select'); }
@@ -1989,7 +2189,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     onInteract();
     // This edge means the active layer's drawings on it; all drawings are the
     // ones any drawing cel of any graph refers to.
-    const edgeIds = (celsOf(edgeById(d, f.edge)) ?? []).filter(id => id !== null), allIds = poolOrder(d);
+    const edgeIds = (celsOf(edgeById(d, f.edge), f.layer) ?? []).filter(id => id !== null), allIds = poolOrder(d);
     const ids = replaceTargets(settings.replaceScope, frameId(), edgeIds, allIds).filter(id => d.pixels.has(id));
     const options = {tolerance: settings.tolerance.replace, mask: currentMask(), lockAlpha: settings.lockAlpha}, to = picker.colour;
     let pixels = 0, drawings = 0;
@@ -2021,7 +2221,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       }
       if (lower === 'c' && selection) { event.preventDefault();return copySelection(); }
       if (lower === 'x' && selection && editable()) { event.preventDefault();return cutSelection(); }
-      if (lower === 'v' && clipboard && editable()) { event.preventDefault();return pasteClipboard(); }
+      if (lower === 'v' && canPaste()) { event.preventDefault();return pasteClipboard(); }
       return false;
     }
     if (event.altKey) return false;
@@ -2045,7 +2245,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     if (key === '-' || key === '_' || key === '−') { event.preventDefault();zoomStep(-1);return true; }
     if (event.shiftKey) return false;
     if (key === '[' || key === ']') { event.preventDefault();setBrushSize(brush.size + (key === ']' ? 1 : -1));return true; }
-    if (keyTools[lower] && editable()) { event.preventDefault();setTool(keyTools[lower]);return true; }
+    if (keyTools[lower] && ready()) { event.preventDefault();setTool(keyTools[lower]);return true; }
     return false;
   }
   function onKeyUp(event) {
@@ -2059,14 +2259,16 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   window.addEventListener('blur', onBlur);
 
   function update(event) {
+    if (['open', 'close', 'reload', 'edit', 'undo', 'redo'].includes(event.reason)) docVersion++;
     if (['open', 'close', 'reload'].includes(event.reason)) {
       cancelGesture();
       selection = null;polygon = null;float = null;lastEntry = null;autoFit = true;preview = null;message('');
-    } else if (gesture && ['undo', 'redo'].includes(event.reason) && doc()?.pixels.get(gesture.id) !== gesture.data) {
+    } else if (gesture && ['undo', 'redo'].includes(event.reason) && !gesture.pending && gesture.data && doc()?.pixels.get(gesture.id) !== gesture.data) {
       // The frame was replaced under the stroke.
       release(gesture.pointerId);
       gesture = null;
-    } else if (gesture && (event.reason === 'select' || event.reason === 'frame') && frameId() !== gesture.id) {
+    } else if (gesture && ['select', 'frame', 'layer', 'graph'].includes(event.reason) && (gesture.pending || frameId() !== gesture.id)) {
+      // Another frame shows: the stroke is recorded where it was painted.
       commitGesture();
     }
     // A pending transform belongs to its frame: it is applied when another
@@ -2191,6 +2393,16 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     get drawing() { return Boolean(gesture) && !['pan', 'marquee', 'pick', 'lasso', 'corner', 'handle'].includes(gesture.type); },
     // The frame id on show, or null for nothing or the empty output.
     get shownFrame() { return previewEmpty() ? null : frameId(); },
+    // What the stage shows (6.3): {mode, pixels, notice}, where `mode` is
+    // 'identity', 'mapped' or 'untransformed' (how the active layer maps),
+    // `pixels` the surface drawn under the overlays, and `notice` the line
+    // shown over the stage, or null without a step on show.
+    get stage() {
+      const d = doc();
+      if (!d || (!preview && !session.frame)) return null;
+      renderNotice();
+      return {mode: stageMode().kind, pixels: stagePixels(), notice: notice.hidden ? '' : notice.querySelector('[data-notice-text]').textContent};
+    },
     draw,
     destroy() {
       destroyed = true;

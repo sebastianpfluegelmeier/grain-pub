@@ -1,10 +1,13 @@
 // The dope sheet of the animation editor (docs/animation-suite.md 6.1 and
 // 6.2): a row per layer, top layer first, each run of equal cels one block,
 // a ruler that scrubs, the selection of rows × steps, the exposure handle,
-// and the input of 6.2 for the mouse, the Pencil and fingers. The timeline
-// part (anim-timeline.js) mounts it under its bar and keeps playback, the
-// onion skin, copy and paste and the menus. Every edit is an anim-cels.js
-// edit recorded with session.edit, so undo and redo work.
+// and the input of 6.2 for the mouse, the Pencil and fingers. A row's header
+// holds the layer's kind icon, its name, the eye and the lock, and is the
+// grip that moves the layer up or down; the active layer is the session's
+// (6.4). The timeline part
+// (anim-timeline.js) mounts it under its bar and keeps playback, the onion
+// skin, copy and paste and the menus. Every edit is an anim-cels.js edit
+// recorded with session.edit, so undo and redo work.
 //
 // The sheet has touch-action: none and scrolls itself for a finger, without
 // momentum, so a finger scrolls and the Pencil and the mouse edit cells
@@ -13,9 +16,9 @@
 // so is a finger while a mouse or Pencil press is in progress. It keeps no
 // scrollbars, so Compact stays as tall as 6.1 says.
 
-import {edgeById, graphOfEdge, layerById, defaultLayerId} from './anim-model.js';
+import {edgeById, graphOfEdge, graphIdOf, layerById, layerLabel, defaultLayerId, contentOf} from './anim-model.js';
 import {MAX_EDGE_FRAMES} from './anim-format.js';
-import {celRuns, drawingUses, runAt, holdBy, moveSteps, deleteSteps} from './anim-cels.js';
+import {celRuns, drawingUses, runAt, holdBy, moveSteps, moveCels, deleteSteps, moveLayer} from './anim-cels.js';
 import {surface, toRGBA, shrinkRGBA, checksum} from './anim-paint.js';
 import {PEN_PALM_REJECTION_MS} from './anim-canvas.js';
 import {icon} from './icons.js';
@@ -26,7 +29,7 @@ import {icon} from './icons.js';
 // drawing row keeps.
 export const SHEET_SIZES = {
   fine: {bar: 32, ruler: 20, row: 28, lane: 16, header: 168, cell: 20, zoom: [10, 64], handle: 10, key: 6, compact: 80, full: 200, drawing: 160},
-  coarse: {bar: 44, ruler: 28, row: 44, lane: 28, header: 132, cell: 32, zoom: [20, 96], handle: 28, key: 16, compact: 116, full: 240, drawing: 200},
+  coarse: {bar: 44, ruler: 28, row: 44, lane: 28, header: 200, cell: 32, zoom: [20, 96], handle: 28, key: 16, compact: 116, full: 240, drawing: 200},
 };
 export const MIN_FULL_HEIGHT = 120;
 // The middle this many px of every cell belong to the cell: the exposure
@@ -36,6 +39,8 @@ export const CELL_MIDDLE = 4;
 // The user's choice of Compact ('true') or Full ('false'); without one the
 // mode follows the screen (defaultCompact).
 export const COMPACT_KEY = 'studio-anim-dopesheet-compact';
+// Ripple (6.2): 'false' when the user turned it off; on by default.
+export const RIPPLE_KEY = 'studio-anim-ripple';
 // A long press holds still this long, within HOLD_SLOP px.
 export const TOUCH_HOLD_MS = 350;
 export const HOLD_SLOP = 10;
@@ -63,19 +68,21 @@ export const sheetSizes = () => SHEET_SIZES[coarsePointer() ? 'coarse' : 'fine']
 // (an iPad on its side), Full otherwise (6.1).
 export const defaultCompact = () => coarsePointer() && media('(orientation: landscape)') && (globalThis.innerHeight ?? Infinity) < 900;
 
-const layerName = (graph, layer) => layer.name || `Layer ${graph.layers.indexOf(layer) + 1}`;
+const layerName = layerLabel;
+// A guide's pen is dashed (anim-view.css).
 function kindIcon(layer) {
-  const [name, label] = layer.kind === 'drawing' && layer.guide ? ['pen', 'Guide layer'] : KINDS[layer.kind] ?? KINDS.drawing;
-  return `<span class="anim-kind" role="img" aria-label="${label}" title="${label}">${icon(name)}</span>`;
+  const guide = layer.kind === 'drawing' && layer.guide, [name, label] = guide ? ['pen', 'Guide layer'] : KINDS[layer.kind] ?? KINDS.drawing;
+  return `<span class="anim-kind${guide ? ' guide' : ''}" role="img" aria-label="${label}" title="${label}">${icon(name)}</span>`;
 }
 
 // `editable()` says whether the document may change now; `playing()` whether
 // the edge plays (thumbnails then skip their checksum); `pinned()` gives the
 // set of pinned drawing ids. `onMenu({x, y})` opens the cel menu at a client
-// point, `onStop()` stops playback, `onChange()` reports a change the bar
-// shows (zoom, mode, Range) and `onError(error)` an edit the document refused.
+// point and `onLayerMenu({x, y, layer})` the layer menu of a layer, `onStop()`
+// stops playback, `onChange()` reports a change the bar shows (zoom, mode,
+// Range, Ripple) and `onError(error)` an edit the document refused.
 export function createDopeSheet({parent, session, storage = null, editable = () => true, playing = () => false, pinned = () => new Set(),
-  onMenu = () => {}, onStop = () => {}, onChange = () => {}, onError = () => {}}) {
+  onMenu = () => {}, onLayerMenu = () => {}, onStop = () => {}, onChange = () => {}, onError = () => {}}) {
   parent.innerHTML = `<div class="anim-sheet" data-sheet tabindex="0" role="application" aria-roledescription="dope sheet" hidden
     aria-label="Dope sheet. Arrow keys select steps and layers, Shift extends the selection, Alt with an arrow moves the selected steps, Delete removes them, Enter opens the cel menu."><div class="anim-sheet-grid" data-sheet-grid></div></div>`;
   const sheet = parent.querySelector('[data-sheet]'), grid = parent.querySelector('[data-sheet-grid]');
@@ -87,9 +94,15 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
   try { const stored = storage?.getItem(COMPACT_KEY);if (stored === 'true' || stored === 'false') compactChoice = stored === 'true'; } catch {}
   // Range: a tap extends the selection from its anchor, as Shift does.
   let rangeMode = false;
-  // The active layer's id, and the selection: two corners of a block of
-  // rows × steps, {edge, anchor: {layer, step}, focus: {layer, step}}.
-  let active = null, selection = null;
+  // Ripple (6.2): the exposure handle and picked-up cels insert and delete
+  // steps when on, and overwrite and empty cels within the rows when off.
+  let ripple = true;
+  try { ripple = storage?.getItem(RIPPLE_KEY) !== 'false'; } catch {}
+  // The selection: two corners of a block of rows × steps, {edge, anchor:
+  // {layer, step}, focus: {layer, step}}. The active layer is the session's;
+  // `quiet` is set while the sheet changes the session's layer and step
+  // itself, so their events wait for the one render that follows.
+  let selection = null, quiet = false;
   // The press in progress (one pointer), the multi-finger gesture, the last
   // tap (for double taps) and the touches down, by pointer id.
   let gesture = null, multi = null, lastTap = null;
@@ -122,28 +135,31 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
   // Rows, top layer first; Compact shows only the active layer's.
   const layers = () => [...(graph()?.layers ?? [])].reverse();
   const rows = () => compact() ? [activeLayer()].filter(Boolean) : layers();
+  // The session's active layer (6.4), which is the graph's default layer
+  // until one is chosen.
   function activeLayer() {
     const g = graph();
     if (!g) return null;
-    return layerById(g, active) ?? layerById(g, defaultLayerId(g)) ?? layers()[0] ?? null;
+    return layerById(g, session.layer) ?? layerById(g, defaultLayerId(g)) ?? layers()[0] ?? null;
   }
+  const activeId = () => activeLayer()?.id ?? null;
+  const graphId = () => graphIdOf(doc(), graph());
 
   // Selection -------------------------------------------------------------------------
 
   function collapse() {
-    const f = frame(), layer = activeLayer()?.id ?? null;
+    const f = frame(), layer = activeId();
     selection = layer === null ? null : {edge: f.edge, anchor: {layer, step: f.index}, focus: {layer, step: f.index}};
   }
   // The selection always holds the current step and the active layer: when
   // either changes elsewhere (the step buttons, playback leaving a range,
-  // undo), it collapses to that cell.
+  // undo, the layer select), it collapses to that cell.
   function normalize() {
     const f = frame(), ids = layers().map(layer => layer.id);
-    active = activeLayer()?.id ?? null;
     if (!selection || selection.edge !== f.edge || !ids.includes(selection.anchor.layer) || !ids.includes(selection.focus.layer)) { collapse();return; }
     for (const corner of [selection.anchor, selection.focus]) corner.step = Math.min(corner.step, f.count - 1);
     const box = bounds();
-    if (f.index < box.start || f.index > box.end || !box.layers.includes(active)) collapse();
+    if (f.index < box.start || f.index > box.end || !box.layers.includes(activeId())) collapse();
   }
   // The selection as the layers it covers, top first, and its steps.
   function bounds() {
@@ -182,24 +198,33 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     if (f && step !== f.index) session.selectFrame(step);
     else render();
   }
+  // Makes `layer` active and `step` current, then renders once with the
+  // selection as it was set before.
+  function place(layer, step) {
+    quiet = true;
+    try {
+      if (layer !== null && layer !== session.layer) session.selectLayer(layer);
+      if (frame() && step !== frame().index) session.selectFrame(step);
+    } finally { quiet = false; }
+    render();
+  }
   // A press on a cell: the layer becomes active and the step current. With
   // `extend` (Range or Shift) the selection grows from its anchor instead.
   function selectCell(layer, step, {extend = false} = {}) {
     normalize();
     const cell = {layer, step};
     selection = extend && selection ? {...selection, focus: cell} : {edge: frame().edge, anchor: {...cell}, focus: cell};
-    active = layer;
-    setCurrent(step);
+    place(layer, step);
   }
-  function selectRun(place) {
-    const run = runAround(place.layer, place.step);
-    selection = {edge: frame().edge, anchor: {layer: place.layer, step: run.start}, focus: {layer: place.layer, step: run.end}};
-    active = place.layer;
-    setCurrent(place.step);
+  function selectRun(cell) {
+    const run = runAround(cell.layer, cell.step);
+    selection = {edge: frame().edge, anchor: {layer: cell.layer, step: run.start}, focus: {layer: cell.layer, step: run.end}};
+    place(cell.layer, cell.step);
   }
   function activate(layer) {
     if (!layerById(graph(), layer)) return;
-    active = layer;
+    quiet = true;
+    try { session.selectLayer(layer); } finally { quiet = false; }
     collapse();
     render();onChange();
   }
@@ -229,18 +254,30 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     }
     return result;
   }
-  // The exposure handle with Ripple on (6.2): k steps more or fewer for the run.
-  const resize = (run, k) => record(() => holdBy(doc(), edge().id, run.start, k, {layer: run.layer}));
-  // Picked-up cels with Ripple on move whole steps; the current step moves along.
+  // The exposure handle (6.2): k steps more or fewer for the run. With
+  // Ripple the edge gains or loses steps; without it the cels after the run
+  // are overwritten, or the run's last cels emptied.
+  const resize = (run, k) => record(() => holdBy(doc(), edge().id, run.start, k, {layer: run.layer, ripple}));
+  // Picked-up cels with Ripple on move whole steps; without it they move
+  // within their rows. The current step moves along.
   function moveTo(at) {
     const box = bounds(), offset = frame().index - box.start;
-    return record(() => moveSteps(doc(), edge().id, box.start, box.end, at), {current: at + offset});
+    const rows = box.layers.filter(id => layerById(graph(), id)?.kind === 'drawing');
+    return record(() => ripple ? moveSteps(doc(), edge().id, box.start, box.end, at) : moveCels(doc(), edge().id, box.start, box.end, at, {layers: rows}),
+      {current: at + offset});
   }
-  // Where picked-up steps go when dropped on `step`: before it when it lies
-  // before them, after it otherwise. `at` counts in the edge without them;
-  // `gap` is the step the drop line stands before. null on the steps themselves.
-  function dropAt(step) {
+  // Where picked-up cels go when dropped on `step`. With Ripple they go
+  // before it when it lies before them and after it otherwise: `at` counts
+  // in the edge without them and `gap` is the step the drop line stands
+  // before. Without Ripple the block lands where the pointer holds the step
+  // it was picked up by (`grab` steps into it), within the edge: `at` is its
+  // first step and `gap` null. null where nothing would move.
+  function dropAt(step, grab = 0) {
     const box = bounds(), count = box.end - box.start + 1;
+    if (!ripple) {
+      const at = clamp(step - grab, 0, edge().steps - count);
+      return at === box.start ? null : {at, gap: null};
+    }
     if (step >= box.start && step <= box.end) return null;
     return step < box.start ? {at: step, gap: step} : {at: step - count + 1, gap: step + 1};
   }
@@ -277,8 +314,8 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     const s = sheetSizes(), shown = rows();
     for (const [name, value] of [['cell', cellSize()], ['row', s.row], ['ruler', s.ruler], ['header', s.header], ['handle', handleWidth()]]) sheet.style.setProperty('--' + name, value + 'px');
     sheet.style.setProperty('--steps', String(e.steps));
-    const pins = pinned(), mode = compact();
-    const key = [version, e.id, e.steps, mode, shown.map(layer => layer.id).join(','), mode ? active : '', [...pins].join(',')].join('|');
+    const pins = pinned(), mode = compact(), views = shown.map(layer => { const view = session.layerView(layer.id, graphId());return `${layer.id}${view.shown ? '' : 'h'}${view.locked ? 'l' : ''}`; });
+    const key = [version, e.id, e.steps, mode, views.join(','), mode ? activeId() : '', [...pins].join(',')].join('|');
     if (key !== built) { build(e, shown, pins, mode);built = key; }
     mark();
     follow();
@@ -289,17 +326,20 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     const numbers = [1];
     for (let n = 5; n <= e.steps; n += 5) numbers.push(n);
     const ruler = `<div class="anim-sheet-ruler" data-sheet-ruler aria-hidden="true">${numbers.map(n => `<span style="--s:${n - 1}">${n}</span>`).join('')}</div>`;
-    const select = `<select data-layer-select aria-label="Active layer">${layers().map(layer => `<option value="${layer.id}" ${layer.id === active ? 'selected' : ''}>${text(layerName(g, layer))}</option>`).join('')}</select>`;
+    const select = `<select data-layer-select aria-label="Active layer">${layers().map(layer => `<option value="${layer.id}" ${layer.id === activeId() ? 'selected' : ''}>${text(layerName(g, layer))}</option>`).join('')}</select>`;
     const lines = shown.map((layer, index) => {
-      const head = mode ? select : `${kindIcon(layer)}<span class="anim-layer-name">${text(layerName(g, layer))}</span>`;
-      return `<div class="anim-sheet-header" data-sheet-header data-layer="${layer.id}" style="grid-row:${index + 2}">${head}</div>
-        <div class="anim-sheet-lane" data-sheet-lane data-layer="${layer.id}" style="grid-row:${index + 2}"></div>`;
+      const name = text(layerName(g, layer)), hiddenHere = Boolean(contentOf(e, layer.id)?.hidden);
+      const head = mode ? `${select}${menuButton(name)}` : `${grip(layer, name)}<button type="button" class="anim-layer-name" data-layer-name
+        title="${name}${hiddenHere ? ', hidden on this edge' : ''}: a tap makes it active, and on the active layer opens the layer menu (so does a long press); drag to move the layer up or down">${name}</button>${toggles(layer, name)}`;
+      return `<div class="anim-sheet-header${hiddenHere ? ' hidden-here' : ''}" data-sheet-header data-layer="${layer.id}" style="grid-row:${index + 2}">${head}</div>
+        <div class="anim-sheet-lane${hiddenHere ? ' hidden-here' : ''}" data-sheet-lane data-layer="${layer.id}" style="grid-row:${index + 2}"></div>`;
     }).join('');
     const skeleton = `<div class="anim-sheet-corner"></div>${ruler}${lines}
       <div class="anim-sheet-playhead" data-sheet-playhead></div>
       <div class="anim-sheet-selection" data-selection-box></div>
       <div class="anim-sheet-preview" data-sheet-preview hidden></div>
       <div class="anim-sheet-drop" data-sheet-drop hidden></div>
+      <div class="anim-sheet-row-drop" data-sheet-row-drop hidden></div>
       <div class="anim-sheet-handle" data-exposure-handle hidden title="Drag to show this drawing for more or fewer steps"></div>`;
     if (drawn?.skeleton !== skeleton) { grid.innerHTML = skeleton;drawn = {skeleton, lanes: []}; }
     const lanes = grid.querySelectorAll('[data-sheet-lane]');
@@ -309,6 +349,18 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     });
     fillThumbs(e);
   }
+  // The kind icon. The whole header is the reorder grip: a mouse or the
+  // Pencil drags it, a finger holds it first, as fingers scroll the sheet.
+  const grip = (layer, name) => `<span class="anim-layer-grip" data-layer-grip title="Drag to move ${name} up or down (a finger holds it first)">${kindIcon(layer)}</span>`;
+  // The eye and the lock are view state (6.2), never saved.
+  function toggles(layer, name) {
+    const view = session.layerView(layer.id, graphId());
+    return `<button type="button" class="anim-icon-button anim-layer-toggle" data-layer-eye aria-pressed="${!view.shown}" aria-label="Hide ${name} on the stage"
+        title="${view.shown ? `Hide ${name} on the stage while you draw; the animation is unchanged` : `${name} is hidden on the stage; tap to show it`}">${icon(view.shown ? 'eye' : 'eye-slash')}</button>
+      <button type="button" class="anim-icon-button anim-layer-toggle" data-layer-lock aria-pressed="${view.locked}" aria-label="Lock ${name}"
+        title="${view.locked ? `${name} is locked; tap to paint on it again` : `Lock ${name}, so nothing paints on it`}">${icon(view.locked ? 'lock-simple' : 'lock-simple-open')}</button>`;
+  }
+  const menuButton = name => `<button type="button" class="anim-icon-button" data-layer-menu aria-haspopup="true" aria-label="Layer menu of ${name}" title="Layer menu: name, eye and lock, guide, hide on this edge, order, duplicate, delete">${icon('dots-three-vertical')}</button>`;
   // Gives every run's thumbnail slot its own canvas, a copy of its drawing's
   // backing canvas, and copies it again where that was redrawn since.
   function fillThumbs(e) {
@@ -357,16 +409,34 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     if (run) set(handle, {e: run.end + 1 + k, r: shown.indexOf(run.layer)});
     const preview = $('[data-sheet-preview]');
     preview.hidden = !k;
-    if (k) set(preview, {s: run.start, n: run.end - run.start + 1 + k, r: shown.indexOf(run.layer)});
+    if (k) set(preview, {s: run.start, n: run.end - run.start + 1 + k, r: shown.indexOf(run.layer), rn: 1});
+    // A drop with Ripple shows a line before the step it goes in at; one
+    // without shows where the block lands, over the rows it covers.
     const drop = $('[data-sheet-drop]'), target = g?.mode === 'pick' ? g.drop : null;
-    drop.hidden = !target;
-    if (target) set(drop, {s: target.gap});
+    drop.hidden = !target || target.gap === null;
+    if (target && target.gap !== null) set(drop, {s: target.gap});
+    if (target && target.gap === null) {
+      const rows = box.layers.filter(id => shown.includes(id));
+      preview.hidden = false;
+      set(preview, {s: target.at, n: box.end - box.start + 1, r: shown.indexOf(rows[0]), rn: rows.length});
+    } else if (!k) set(preview, {rn: 1});
+    // A dragged grip shows the gap between rows the layer would move to.
+    const rowDrop = $('[data-sheet-row-drop]'), gap = g?.mode === 'reorder' ? g.gap : null;
+    rowDrop.hidden = gap === null || gap === undefined;
+    if (!rowDrop.hidden) set(rowDrop, {r: gap});
+    const current = activeId();
+    for (const header of grid.querySelectorAll('[data-sheet-header]')) {
+      const on = header.dataset.layer === String(current);
+      header.classList.toggle('active', on);
+      if (on) header.setAttribute('aria-current', 'true');else header.removeAttribute('aria-current');
+      header.classList.toggle('moving', g?.mode === 'reorder' && header.dataset.layer === String(g.layer));
+    }
     sheet.classList.toggle('held', Boolean(g?.held));
   }
   // Keeps the current step and the active row in view when they change, but
   // not while a finger scrolls.
   function follow() {
-    const f = frame(), key = `${f.edge}:${f.index}:${active}`;
+    const f = frame(), active = activeId(), key = `${f.edge}:${f.index}:${active}`;
     if (followed === key) return;
     if (followed?.split(':')[0] !== String(f.edge)) { sheet.scrollLeft = 0;sheet.scrollTop = 0; }
     followed = key;
@@ -453,7 +523,8 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
   }
 
   function down(event) {
-    if (!edge() || event.target.closest?.('select,button,input')) return;
+    // The eye, the lock and the layer menu's button act on their click.
+    if (!edge() || event.target.closest?.('select,input,button:not([data-layer-name])')) return;
     const touch = event.pointerType === 'touch';
     if (touch) {
       if (pens.size || Date.now() < penUntil || (gesture && !gesture.touch)) { event.preventDefault();return; }
@@ -464,7 +535,10 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     const target = event.target;
     let next = null;
     if (target.closest?.('[data-sheet-ruler]')) next = {kind: 'scrub'};
-    else if (target.closest?.('[data-sheet-header]')) next = {kind: 'header', layer: Number(target.closest('[data-sheet-header]').dataset.layer)};
+    else if (target.closest?.('[data-sheet-header]')) {
+      const layer = Number(target.closest('[data-sheet-header]').dataset.layer);
+      next = {kind: 'header', layer, wasActive: layer === activeId(), onName: Boolean(target.closest('[data-layer-name]'))};
+    }
     else if (target.closest?.('[data-exposure-handle],[data-sheet-lane]')) {
       const run = handleAt(event);
       next = run ? {kind: 'handle', run, k: 0} : {kind: 'cell'};
@@ -478,7 +552,11 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     listen();
     if (gesture.kind === 'scrub') { onStop();setCurrent(gesture.place.step); }
     else if (gesture.kind === 'handle') onStop();
-    else if (gesture.kind === 'header' && !touch) activate(gesture.layer);
+    else if (gesture.kind === 'header') {
+      const g = gesture;
+      g.timer = setTimeout(() => { if (gesture === g && !g.mode) { g.held = true;onStop();mark(); } }, TOUCH_HOLD_MS);
+      if (!touch) activate(g.layer);
+    }
     else if (gesture.kind === 'cell') startCell(event);
   }
   // A mouse or Pencil press selects at once; a finger selects when it lifts
@@ -505,10 +583,9 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
   // The cell a long press or a right-click lands on. Outside the selection
   // it is selected; inside, the selection stays and the cell becomes the
   // current one, so the cel menu acts where the press was.
-  function pressCell(place) {
-    if (!inSelection(place)) { selectCell(place.layer, place.step);return; }
-    active = place.layer;
-    setCurrent(place.step);
+  function pressCell(cell) {
+    if (!inSelection(cell)) { selectCell(cell.layer, cell.step);return; }
+    place(cell.layer, cell.step);
   }
   function move(event) {
     const point = touches.get(event.pointerId);
@@ -523,9 +600,18 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
       if (k !== g.k) { g.k = k;mark(); }
       return;
     }
+    // A header is its layer's grip: a drag moves the layer up or down, at
+    // once with a mouse or the Pencil, after a long press with a finger.
+    if (g.kind === 'header' && (g.held || !g.touch) && editable() && !compact() && layers().length > 1) {
+      if (!g.mode && far) { g.mode = 'reorder';clearTimeout(g.timer); }
+      if (g.mode === 'reorder') { g.gap = rowGap(event);mark(); }
+      return;
+    }
     if (g.held) {
-      if (!g.mode && far && g.kind === 'cell' && editable()) g.mode = 'pick';
-      if (g.mode === 'pick') { g.drop = dropAt(locate(event).step);g.aimed ||= Boolean(g.drop);mark(); }
+      if (!g.mode && far && g.kind === 'cell' && editable()) { g.mode = 'pick';g.grab = clamp(g.place.step - bounds().start, 0, bounds().end - bounds().start); }
+      // A long press on a header that then moves away opens nothing.
+      if (!g.mode && far && g.kind !== 'cell') g.mode = 'away';
+      if (g.mode === 'pick') { g.drop = dropAt(locate(event).step, g.grab);g.aimed ||= Boolean(g.drop);mark(); }
       return;
     }
     if (g.touch) {
@@ -561,7 +647,7 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
       else mark();
       return;
     }
-    if (g.kind === 'header') { if (g.touch && !g.mode) activate(g.layer);else mark();return; }
+    if (g.kind === 'header') { releaseHeader(g, event);return; }
     if (g.kind !== 'cell') { mark();return; }
     // A long press released over the picked-up cels, without having shown a
     // place to drop them, is a long press: the cel menu opens.
@@ -569,6 +655,41 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     if (g.held) { mark();openMenu(event);return; }
     if (g.mode) { mark();return; }
     tap(g, event);
+  }
+  // The end of a press on a row's header (6.2): a tap or a click makes the
+  // layer active, and one on the active layer's name opens its layer menu,
+  // as a long press does; a drag moves the layer.
+  function releaseHeader(g, event) {
+    if (g.mode === 'reorder') { reorder(g.layer, g.gap);return; }
+    if (g.mode) { mark();return; }
+    if (g.held) { layerMenu(g.layer);return; }
+    if (g.touch) activate(g.layer);
+    if (g.wasActive && g.onName) layerMenu(g.layer);
+    else mark();
+  }
+  // The gap between rows nearest a client point, 0 above the top row.
+  function rowGap(event) {
+    const s = sheetSizes(), box = sheet.getBoundingClientRect(), y = event.clientY - box.top - s.ruler + sheet.scrollTop;
+    return clamp(Math.round(y / s.row), 0, rows().length);
+  }
+  // Moves a layer to the gap `gap` between the rows, top first.
+  function reorder(layer, gap) {
+    const shown = rows(), from = shown.findIndex(row => row.id === layer), to = gap > from ? gap - 1 : gap;
+    if (from < 0 || gap === null || gap === undefined || to === from) { mark();return; }
+    onStop();
+    try {
+      const edit = moveLayer(doc(), graphId(), layer, shown.length - 1 - to);
+      session.edit(edit.change, edit);
+    } catch (error) { onError(error); }
+    mark();
+  }
+  // Opens the layer menu of a layer, which becomes active, beside its header.
+  function layerMenu(layer) {
+    onStop();
+    if (layer !== activeId()) activate(layer);
+    const header = grid.querySelector(`[data-sheet-header][data-layer="${layer}"]`), box = header?.getBoundingClientRect();
+    mark();
+    onLayerMenu({x: box?.left ?? 0, y: box?.top ?? 0, layer});
   }
   // A tap or a click that did not drag. A second one on the same run within
   // DOUBLE_TAP_MS selects the run. A finger selects now, as the mouse and the
@@ -623,7 +744,7 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     unlisten();
     if (tap && count === 2) session.undo();
     else if (tap && count >= 3) session.redo();
-    if (moved) { followed = `${frame()?.edge}:${frame()?.index}:${active}`;onChange(); }
+    if (moved) { followed = `${frame()?.edge}:${frame()?.index}:${activeId()}`;onChange(); }
     if (edge()) mark();
   }
 
@@ -666,9 +787,23 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
   // does it through the press, so the browser's own menu is ignored then.
   sheet.addEventListener('contextmenu', event => {
     event.preventDefault();
-    if (!edge() || gesture || multi || touches.size || !event.target.closest?.('[data-sheet-lane]')) return;
+    if (!edge() || gesture || multi || touches.size) return;
+    const header = event.target.closest?.('[data-sheet-header]');
+    if (header) { layerMenu(Number(header.dataset.layer));return; }
+    if (!event.target.closest?.('[data-sheet-lane]')) return;
     pressCell(locate(event));
     openMenu(event);
+  });
+  // The eye and the lock of a row, the layer menu's button of Compact, and
+  // the keyboard's click on a layer's name (a pointer's press is a gesture).
+  sheet.addEventListener('click', event => {
+    const button = event.target.closest?.('button'), header = button?.closest('[data-sheet-header]');
+    if (!header || button.disabled || !edge()) return;
+    const layer = Number(header.dataset.layer), view = session.layerView(layer, graphId());
+    if (button.matches('[data-layer-eye]')) session.setLayerView(layer, {shown: !view.shown}, graphId());
+    else if (button.matches('[data-layer-lock]')) session.setLayerView(layer, {locked: !view.locked}, graphId());
+    else if (button.matches('[data-layer-menu]')) layerMenu(layer);
+    else if (button.matches('[data-layer-name]') && event.detail === 0) { if (layer === activeId()) layerMenu(layer);else activate(layer); }
   });
   // Ctrl or Cmd with the wheel zooms about the pointer; otherwise the wheel
   // scrolls, vertically only when there are rows to scroll.
@@ -700,9 +835,9 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     const handled = () => { event.preventDefault();event.stopPropagation(); };
     if (across && event.altKey) { handled();nudge(across); }
     else if ((across || upDown) && event.shiftKey) { handled();selectCell(row(selection.focus.layer), clamp(selection.focus.step + (across ?? 0), 0, e.steps - 1), {extend: true}); }
-    else if (across) { handled();selectCell(active, clamp(f.index + across, 0, e.steps - 1)); }
-    else if (upDown) { handled();selectCell(row(active), f.index); }
-    else if (event.key === 'Home' || event.key === 'End') { handled();selectCell(active, event.key === 'Home' ? 0 : e.steps - 1); }
+    else if (across) { handled();selectCell(activeId(), clamp(f.index + across, 0, e.steps - 1)); }
+    else if (upDown) { handled();selectCell(row(activeId()), f.index); }
+    else if (event.key === 'Home' || event.key === 'End') { handled();selectCell(activeId(), event.key === 'Home' ? 0 : e.steps - 1); }
     else if ((event.key === 'Delete' || event.key === 'Backspace') && !event.altKey) { handled();removeSelected(); }
     else if (event.key === 'Enter' || event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey)) {
       handled();
@@ -712,9 +847,11 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
   });
 
   function update(event) {
+    // The sheet's own change of the layer or the step renders once it is done.
+    if (quiet && (event.reason === 'layer' || event.reason === 'frame')) return;
     if (['open', 'close', 'reload'].includes(event.reason)) {
       thumbs.clear();dirty.clear();
-      selection = null;active = null;followed = null;
+      selection = null;followed = null;
       clearTimeout(gesture?.timer);gesture = null;
     }
     if (['open', 'close', 'reload', 'edit', 'undo', 'redo'].includes(event.reason)) version++;
@@ -756,6 +893,15 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     zoomBy,
     get range() { return rangeMode; },
     setRange(value) { rangeMode = Boolean(value);onChange(); },
+    // Ripple (6.2), stored per browser.
+    get ripple() { return ripple; },
+    setRipple(value) {
+      ripple = Boolean(value);
+      try { storage?.setItem(RIPPLE_KEY, String(ripple)); } catch {}
+      onChange();
+    },
+    // Opens the layer menu of a layer, as a long press on its header does.
+    openLayerMenu: layer => layerMenu(layer ?? activeId()),
     destroy() {
       clearTimeout(gesture?.timer);
       gesture = null;multi = null;touches.clear();

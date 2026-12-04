@@ -1,3 +1,3 @@
-built_at=2026-12-03T19:13:07Z
-source_commit=e417398566c4cee4ca4858a1be2a17b0e1cf7de9
+built_at=2026-12-04T12:48:48Z
+source_commit=02d4a0cdd35abe16787005860ff0423285075a6a
 source_state=clean

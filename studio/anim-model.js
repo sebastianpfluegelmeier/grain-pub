@@ -7,12 +7,13 @@
 // edit touched (6.8).
 
 import {FORMAT_BYTES, MAX_SIDE, MAX_NODES, MAX_EDGES, MAX_NODE_ID, MAX_FRAMES, MAX_PIXEL_BYTES, MAX_EDGE_FRAMES, validNodeName,
-  drawingLayer, poolOrder} from './anim-format.js';
+  drawingLayer, poolOrder, checkLimits} from './anim-format.js';
 import {buildGraph, distance} from './anim-machine.js';
 import {isBlank, tweenFrame} from './anim-paint.js';
 import {SHAPE_KINDS, MIN_EDGE_LENGTH, MAX_EDGE_LENGTH, MAX_PARAMETERS, MAX_SHAPES, MIN_POINTS, MAX_POINTS, MAX_KEYFRAMES,
   RESERVED_PARAMETER_NAMES, trackNames, hasTrack, isColorTrack, pointOfTrack, pointTrack, validParameterName, parseColor,
-  formatColor, validCurve, splitCurve, sampleTrack, sliderRange, checkShape} from './anim-vector.js';
+  formatColor, validCurve, sampleTrack, sliderRange, checkShape} from './anim-vector.js';
+import {keyAt, checkKeyIndex, insertKey, moveKey, deleteKey, setKeyCurve, setCurve, fitTrack, reverseTrack, reverseKeys} from './anim-track.js';
 
 // Pixel formats, as the new-animation form offers them. A vector animation
 // has the format VECTOR.
@@ -244,10 +245,11 @@ export function layerById(graph, id) {
 }
 
 // The layer that frame edits draw on when none is named: the bottom drawing
-// layer, which is the only layer of a format 1 document. null when the graph
-// has none.
+// layer that is not a guide, which is the only layer of a format 1
+// document, else the bottom guide. null when the graph has no drawing layer.
 export function defaultLayerId(graph) {
-  return graph?.layers?.find(layer => layer.kind === 'drawing')?.id ?? null;
+  const drawing = (graph?.layers ?? []).filter(layer => layer.kind === 'drawing');
+  return (drawing.find(layer => !layer.guide) ?? drawing[0])?.id ?? null;
 }
 
 // What layer `layerId` does on `edge`, or null. Content is sparse: with
@@ -621,11 +623,11 @@ function reorderSteps(edge, order) {
 }
 
 // Plays the edge back to front on every layer. Keys mirror with the steps,
-// and each move keeps its curve, reversed, as on a vector edge.
+// and each move keeps its curve, reversed (reverseKeys, as Reverse does).
 function reverseSteps(edge) {
   for (const entry of edge.content) {
     if (Array.isArray(entry.cels)) entry.cels.reverse();
-    for (const [property, track] of Object.entries(entry.tracks)) entry.tracks[property] = reverseTrack(track, edge.steps - 1);
+    for (const [property, track] of Object.entries(entry.tracks)) entry.tracks[property] = reverseKeys(track, 0, edge.steps - 1, edge.steps, property === 'state');
   }
 }
 
@@ -849,7 +851,8 @@ export function resizeAnimation(doc, width, height, anchor = 'center') {
     doc.width = width;doc.height = height;
     return {width, height};
   }
-  if (poolSize(doc) * width * height * FORMAT_BYTES[doc.format] > MAX_PIXEL_BYTES) fail('The frames of this animation would exceed 32 MiB');
+  // The work a frame takes grows with the canvas (R5), as do the drawings.
+  checkLimits({...doc, width, height});
   const n = FORMAT_BYTES[doc.format];
   const dx = Math.floor((width - doc.width) * horizontal), dy = Math.floor((height - doc.height) * vertical);
   const x0 = Math.max(0, dx), x1 = Math.min(width, dx + doc.width), y0 = Math.max(0, dy), y1 = Math.min(height, dy + doc.height);
@@ -873,6 +876,101 @@ export function resizeAnimation(doc, width, height, anchor = 'center') {
   }
   doc.width = width;doc.height = height;
   return {width, height};
+}
+
+// Layers and painting (docs/animation-suite.md 3.9, 6.2 and 6.3) ---------------
+
+// How the editor names a layer: its name, or "Layer N" counted from the
+// bottom of its graph.
+export const layerLabel = (graph, layer) => layer.name || `Layer ${graph.layers.indexOf(layer) + 1}`;
+
+// The drawing layer `layerId` of an edge's graph, and the edge, for the
+// edits that set its cels.
+function drawingCel(doc, edgeId, layerId, step) {
+  const edge = needPixelEdge(doc, edgeId), layer = layerById(graphOfEdge(doc, edgeId), layerId);
+  if (layer?.kind !== 'drawing') fail(`Layer ${layerId} is not a drawing layer`);
+  if (!Number.isInteger(step) || step < 0 || step >= edge.steps) fail(`Edge ${edgeId} has no step ${step + 1}`);
+  return edge;
+}
+
+// Shows drawing `id` (or nothing, null) at one step of a drawing layer.
+// Returns the id.
+export function setCel(doc, edgeId, layerId, step, id) {
+  const edge = drawingCel(doc, edgeId, layerId, step);
+  if (id !== null) {
+    if (!doc.pixels.has(id)) fail(`Drawing ${id} does not exist`);
+    if (!poolOrder(doc).includes(id)) checkRoomForDrawings(doc, 1);
+  }
+  const entry = contentOf(edge, layerId, id !== null);
+  if (entry) entry.cels[step] = id;
+  return id;
+}
+
+// Why the stage cannot paint layer `layerId` on an edge (6.3), or null.
+// `locked` is the layer's lock, which is view state.
+export function paintRefusal(doc, edgeId, layerId, {locked = false} = {}) {
+  const edge = edgeById(doc, edgeId), graph = edge && graphOfEdge(doc, edgeId), layer = graph && layerById(graph, layerId);
+  if (!layer) return 'Choose a layer to draw on.';
+  if (layer.kind === 'clip' || layer.kind === 'live') return 'Enter the subgraph to draw in it.';
+  if (layer.kind === 'copy') {
+    const source = layerById(graph, layer.source);
+    return `This layer copies ${source ? layerLabel(graph, source) : 'another layer'}.`;
+  }
+  if (locked) return 'The layer is locked.';
+  if (contentOf(edge, layerId)?.hidden) return 'The layer is hidden on this edge.';
+  return null;
+}
+
+// Painting an empty cel (6.3) creates its drawing in the stroke's undo step.
+// beginNewCel puts a blank drawing into `doc.pixels`, outside the history,
+// and returns the pending cel {edge, layer, step, id} that composites show
+// in place of the empty one while the stroke paints into it. At the end of
+// the stroke newCelEdit gives the edit that shows it there, one undo step
+// for the drawing and the cel, or deletes a drawing left blank and gives
+// null: a blank stroke records nothing. cancelNewCel deletes it.
+export function beginNewCel(doc, {edge: edgeId, layer, step}) {
+  const edge = drawingCel(doc, edgeId, layer, step);
+  if (celsOf(edge, layer)[step] !== null) fail('This cel shows a drawing already');
+  checkRoomForDrawings(doc, 1);
+  const id = newFrameId(doc);
+  doc.pixels.set(id, blankFrame(doc));
+  return {edge: edgeId, layer, step, id};
+}
+
+export function cancelNewCel(doc, pending) {
+  if (pending) doc.pixels.delete(pending.id);
+}
+
+export function newCelEdit(doc, pending) {
+  const data = doc.pixels.get(pending.id);
+  if (!data || isBlank(doc.format, data)) {
+    doc.pixels.delete(pending.id);
+    return null;
+  }
+  const {edge, layer, step, id} = pending;
+  return {label: 'Draw', edges: [edge], frames: [id], before: new Map([[id, null]]), change: d => setCel(d, edge, layer, step, id)};
+}
+
+// newCelEdit recorded: the result, or undefined when nothing was recorded.
+export function commitNewCel(history, doc, pending) {
+  const edit = newCelEdit(doc, pending);
+  return edit ? recordEdit(history, doc, edit.change, edit) : undefined;
+}
+
+// A stroke that painted into drawings as the pointer moved (6.3): `entries`
+// [{id, data, base}] are the pixel arrays it painted and copies taken when
+// it began. A drawing whose array was replaced meanwhile (an undo) is left
+// out. The edit changes no metadata, so it is scoped to no edge. null when
+// nothing is left to record.
+export function inPlaceEdit(doc, entries, {label = 'Paint'} = {}) {
+  const kept = entries.filter(entry => doc.pixels.get(entry.id) === entry.data);
+  if (!kept.length) return null;
+  return {label, edges: [], frames: kept.map(entry => entry.id), before: new Map(kept.map(entry => [entry.id, entry.base])), change: () => {}};
+}
+
+export function commitInPlace(history, doc, entries, options) {
+  const edit = inPlaceEdit(doc, entries, options);
+  return edit ? recordEdit(history, doc, edit.change, edit) : undefined;
 }
 
 // Saved swatches (6.6) live in the file's `palette` as #rrggbbaa strings.
@@ -956,11 +1054,6 @@ function checkCurve(curve) {
   return curve.slice();
 }
 
-const setCurve = (keyframe, curve) => {
-  if (curve) keyframe.curve = curve;
-  else delete keyframe.curve;
-};
-
 export function snapTime(t) {
   return Math.round(t * KEYFRAME_STEPS_PER_SECOND) / KEYFRAME_STEPS_PER_SECOND;
 }
@@ -980,62 +1073,24 @@ export function keyframeTime(edge, t) {
   return checkTime(edge, t);
 }
 
-function checkKeyframeIndex(track, index) {
-  if (!Number.isInteger(index) || index < 0 || index >= track.length) fail(`This property has no keyframe ${index + 1}`);
-  return index;
-}
+// The keyframe core is anim-track.js; these keep the vector editor's
+// times, colours and messages.
 
-const keyframeAt = (track, t) => track.findIndex(keyframe => Math.abs(keyframe.t - t) < SAME_TIME);
+const keyframeAt = keyAt;
 
 // The index of the keyframe at `t`, added when there is none. A new keyframe
 // takes the value the track has at `t`. Inside a move, the move's speed curve
 // is split at `t`, so the movement stays as it was.
 function insertKeyframe(track, t) {
-  const found = keyframeAt(track, t);
+  const found = keyAt(track, t);
   if (found >= 0) return found;
-  if (track.length >= MAX_KEYFRAMES) fail(`A property can have at most ${MAX_KEYFRAMES} keyframes`);
-  const next = track.findIndex(keyframe => keyframe.t > t);
-  const index = next < 0 ? track.length : next;
   const value = sampleTrack(track, t);
-  const keyframe = {t, v: Array.isArray(value) ? formatColor(value) : value};
-  if (index > 0 && index < track.length) {
-    const from = track[index - 1], to = track[index];
-    const [left, right] = splitCurve(from.curve, (t - from.t) / (to.t - from.t));
-    setCurve(from, left);
-    setCurve(keyframe, right);
-  }
-  track.splice(index, 0, keyframe);
-  return index;
-}
-
-// Shortening an edge drops the keyframes after its new end. A track whose
-// keyframes all lie after it keeps its first one, moved to the new end, since
-// every property needs a keyframe.
-function fitTrack(track, length) {
-  const kept = track.filter(keyframe => keyframe.t <= length);
-  return kept.length ? kept : [{...track[0], t: length}];
+  return insertKey(track, t, {value: Array.isArray(value) ? formatColor(value) : value});
 }
 
 // A malformed track of a pasted clip is left for checkShape to report.
 function fitShape(shape, length) {
   for (const [name, track] of Object.entries(shape.tracks)) if (Array.isArray(track) && track.length) shape.tracks[name] = fitTrack(track, length);
-}
-
-// Playing a move backwards needs the speed curve turned half around: the
-// curve through (1 - x, 1 - y), with its control points swapped.
-const reverseCurve = ([x1, y1, x2, y2]) => [1 - x2, 1 - y2, 1 - x1, 1 - y1];
-
-// The track as it plays backwards on an edge of `length` seconds. Each move
-// keeps its curve, reversed and moved to the keyframe it now leaves from.
-function reverseTrack(track, length) {
-  const reversed = track.map((keyframe, index) => {
-    const before = track[index - 1];
-    const result = {t: Math.min(length, Math.max(0, length - keyframe.t)), v: keyframe.v};
-    if (before?.curve) result.curve = Array.isArray(before.curve) ? reverseCurve(before.curve) : before.curve;
-    return result;
-  }).reverse();
-  // Rounding can make two times equal; the file needs them increasing.
-  return reversed.filter((keyframe, index) => index === 0 || keyframe.t > reversed[index - 1].t);
 }
 
 function reverseShapes(edge) {
@@ -1290,25 +1345,17 @@ export function keyframeShapeAt(doc, edgeId, shapeIndex, t) {
 export function moveKeyframe(doc, edgeId, shapeIndex, property, index, t) {
   const {edge, shape} = needShape(doc, edgeId, shapeIndex);
   const track = needTrack(shape, property);
-  checkKeyframeIndex(track, index);
-  const time = checkTime(edge, t);
-  const other = keyframeAt(track, time);
-  if (other >= 0 && other !== index) fail('This property already has a keyframe at that time');
-  const [keyframe] = track.splice(index, 1);
-  keyframe.t = time;
-  const next = track.findIndex(other => other.t > time);
-  const at = next < 0 ? track.length : next;
-  track.splice(at, 0, keyframe);
-  return at;
+  checkKeyIndex(track, index);
+  return moveKey(track, index, checkTime(edge, t));
 }
 
 // Removes keyframe `index`; every property keeps at least one. Returns it.
 export function deleteKeyframe(doc, edgeId, shapeIndex, property, index) {
   const {shape} = needShape(doc, edgeId, shapeIndex);
   const track = needTrack(shape, property);
-  checkKeyframeIndex(track, index);
+  checkKeyIndex(track, index);
   if (track.length <= 1) fail('A property keeps at least one keyframe');
-  return track.splice(index, 1)[0];
+  return deleteKey(track, index);
 }
 
 // Sets the speed curve from keyframe `index` toward the next one: four
@@ -1316,9 +1363,8 @@ export function deleteKeyframe(doc, edgeId, shapeIndex, property, index) {
 export function setKeyframeCurve(doc, edgeId, shapeIndex, property, index, curve) {
   const {shape} = needShape(doc, edgeId, shapeIndex);
   const track = needTrack(shape, property);
-  checkKeyframeIndex(track, index);
-  setCurve(track[index], checkCurve(curve));
-  return track[index];
+  checkKeyIndex(track, index);
+  return setKeyCurve(track, index, checkCurve(curve));
 }
 
 // Parameters ---------------------------------------------------------------------

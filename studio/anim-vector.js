@@ -7,6 +7,12 @@
 // A shape has the form of the file and of the editor document:
 // {kind, points (polygons only), tracks: {name: [{t, v, curve?}]},
 // assignments: [{property, parameter, factor}]}. Colour values are '#rrggbb'.
+// Speed curves and the keyframe core live in anim-track.js, shared with the
+// motion keys of pixel animations.
+
+import {ease, spanAt, MAX_KEYFRAMES} from './anim-track.js';
+
+export {ease, splitCurve, MAX_KEYFRAMES} from './anim-track.js';
 
 export const SHAPE_KINDS = Object.freeze(['rectangle', 'oval', 'polygon']);
 export const MIN_EDGE_LENGTH = 0.05;
@@ -17,7 +23,6 @@ export const MAX_SHAPES = 256;
 // more than two.
 export const MIN_POINTS = 2;
 export const MAX_POINTS = 256;
-export const MAX_KEYFRAMES = 1024;
 export const MAX_PARAMETER_NAME_LEN = 64;
 // The builtin arguments of animation_graph. Parameters are passed as named
 // arguments of the same call, so they cannot use these names.
@@ -28,8 +33,6 @@ export const KAPPA = 0.5522847498307936;
 export const COMMON_TRACKS = Object.freeze(['x', 'y', 'rotation', 'outline_thickness', 'outline_color', 'outline_opacity', 'fill_color', 'fill_opacity']);
 export const BOX_TRACKS = Object.freeze(['width', 'height']);
 export const POINT_PARTS = Object.freeze(['x', 'y', 'in.x', 'in.y', 'out.x', 'out.y']);
-// Newton steps on a speed curve stop once x(s) is this close to the progress.
-const CURVE_EPSILON = 1e-12;
 const COLOR = /^#[0-9a-fA-F]{6}$/;
 const PARAMETER_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 // Point indices are decimal without leading zeros, so every track has one name.
@@ -185,91 +188,6 @@ export function checkShape(edgeId, shape, length, parameters) {
 
 // Evaluation -----------------------------------------------------------------
 
-// One coordinate of the speed curve: a cubic Bézier from 0 to 1 with inner
-// control values p1 and p2, at curve parameter s.
-function bezier(p1, p2, s) {
-  const c = 3 * p1;
-  const b = 3 * (p2 - p1) - c;
-  const a = 1 - c - b;
-  return ((a * s + b) * s + c) * s;
-}
-
-function bezierSlope(p1, p2, s) {
-  const c = 3 * p1;
-  const b = 3 * (p2 - p1) - c;
-  const a = 1 - c - b;
-  return (3 * a * s + 2 * b) * s + c;
-}
-
-// The curve parameter s where x(s) equals x, for x in 0..1. Newton's method
-// from s = x usually converges in a few steps; where the curve is flat it can
-// stall or jump out of 0..1, and bisection finishes the job, which always
-// works because x(s) never decreases for x1, x2 in 0..1.
-function solveCurve(x1, x2, x) {
-  let s = x;
-  for (let i = 0; i < 8; i++) {
-    const error = bezier(x1, x2, s) - x;
-    if (Math.abs(error) < CURVE_EPSILON) return s;
-    const slope = bezierSlope(x1, x2, s);
-    if (Math.abs(slope) < 1e-6) break;
-    s -= error / slope;
-    if (!(s >= 0 && s <= 1)) break;
-  }
-  let low = 0, high = 1;
-  s = x;
-  for (let i = 0; i < 64; i++) {
-    const value = bezier(x1, x2, s);
-    if (Math.abs(value - x) < CURVE_EPSILON) return s;
-    if (value < x) low = s;
-    else high = s;
-    s = (low + high) / 2;
-  }
-  return s;
-}
-
-// The eased progress of a speed curve, with CSS cubic-bezier semantics: solve
-// x(s) = progress for s and return y(s). A missing curve is linear.
-export function ease(curve, progress) {
-  if (!curve) return progress;
-  if (progress <= 0) return 0;
-  if (progress >= 1) return 1;
-  const [x1, y1, x2, y2] = curve;
-  return bezier(y1, y2, solveCurve(x1, x2, progress));
-}
-
-// Splits a speed curve where it reaches `progress` (0..1, exclusive), so a
-// keyframe added there keeps the movement: returns the curves of the two
-// halves, each scaled back to run from (0, 0) to (1, 1). A half whose values
-// do not change (it starts and ends at the same y) cannot be scaled and comes
-// back null, as does every half of a linear curve.
-export function splitCurve(curve, progress) {
-  if (!curve) return [null, null];
-  const [x1, y1, x2, y2] = curve;
-  const s = solveCurve(x1, x2, progress);
-  const lerp = (a, b) => a + (b - a) * s;
-  const [ax, ay, bx, by, cx, cy] = [lerp(0, x1), lerp(0, y1), lerp(x1, x2), lerp(y1, y2), lerp(x2, 1), lerp(y2, 1)];
-  const [dx, dy, ex, ey] = [lerp(ax, bx), lerp(ay, by), lerp(bx, cx), lerp(by, cy)];
-  const [fx, fy] = [lerp(dx, ex), lerp(dy, ey)];
-  const unit = value => Math.min(1, Math.max(0, value));
-  const checked = curve => curve.every(isNumber) ? curve : null;
-  const left = fx > 0 && fy !== 0 ? checked([unit(ax / fx), ay / fy, unit(dx / fx), dy / fy]) : null;
-  const right = fx < 1 && fy !== 1
-    ? checked([unit((ex - fx) / (1 - fx)), (ey - fy) / (1 - fy), unit((cx - fx) / (1 - fx)), (cy - fy) / (1 - fy)])
-    : null;
-  return [left, right];
-}
-
-// Index of the first keyframe later than t; NaN finds none before the first.
-function nextKeyframe(keyframes, t) {
-  let low = 0, high = keyframes.length;
-  while (low < high) {
-    const middle = (low + high) >> 1;
-    if (keyframes[middle].t <= t) low = middle + 1;
-    else high = middle;
-  }
-  return low;
-}
-
 const sampleValue = value => typeof value === 'string' ? parseColor(value) : value;
 
 // A track's keyframed value at t seconds: the first keyframe's value before
@@ -277,11 +195,9 @@ const sampleValue = value => typeof value === 'string' ? parseColor(value) : val
 // next along the earlier keyframe's speed curve. Colours come back as
 // [r, g, b] with fractional channels, moved one sRGB channel at a time.
 export function sampleTrack(keyframes, t) {
-  const next = nextKeyframe(keyframes, t);
-  if (next === 0) return sampleValue(keyframes[0].v);
-  if (next === keyframes.length) return sampleValue(keyframes[next - 1].v);
-  const from = keyframes[next - 1], to = keyframes[next];
-  const eased = ease(from.curve, (t - from.t) / (to.t - from.t));
+  const {from, to, progress} = spanAt(keyframes, t);
+  if (!to) return sampleValue(from.v);
+  const eased = ease(from.curve, progress);
   const mix = (a, b) => a + (b - a) * eased;
   if (typeof from.v === 'string') {
     const a = parseColor(from.v), b = parseColor(to.v);
