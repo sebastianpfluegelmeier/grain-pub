@@ -23,6 +23,7 @@ import {createAnimationTimeline} from './anim-timeline.js';
 import {sheetSizes, MIN_FULL_HEIGHT} from './anim-dopesheet.js';
 import {changeDrawingRate, RATE_FACTORS} from './anim-cels.js';
 import {insertAnimation, clipFault, clipTarget} from './anim-subgraphs.js';
+import {worldMatrix} from './anim-motion.js';
 // Format 2, which the editor only validates (through anim-format.js) until
 // it opens such files in M6.
 import './anim-layers.js';
@@ -39,6 +40,10 @@ const KEEPALIVE_LIMIT = 60 * 1024;
 export const PLACE_KEY = 'studio-anim-place';
 // How the stage shows the layers other than the active one (6.3).
 export const LIGHT_TABLE_KEY = 'studio-anim-light-table';
+// Whether a subgraph shows the picture of the graph it was entered from
+// behind it (6.6), and how strongly.
+export const PARENT_CONTEXT_KEY = 'studio-anim-parent-context';
+export const PARENT_OPACITY = 0.35;
 // A press on the − or + of a number field: how far it may move and still
 // change the field, and how long a finger or the Pencil holds it before it
 // steps without being released.
@@ -70,7 +75,9 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     </aside>
     <section class="anim-canvas-area" aria-label="Drawing">
       <header class="anim-document" data-document></header>
-      <div class="anim-format-notice" data-format-notice role="status" hidden><p data-notice-text></p><button data-notice-flat>Duplicate as flattened</button><button class="anim-icon-button" data-notice-dismiss aria-label="Dismiss" title="Dismiss">${icon('x')}</button></div>
+      <div class="anim-format-notice" data-format-notice role="status" hidden>
+        <div class="anim-format-notice-line"><p data-notice-summary>Saved in format 2 — older builds can't open it.</p><button data-notice-details aria-expanded="false" title="The whole notice: why it is format 2 and how to undo it">details</button><button data-notice-flat>Duplicate as flattened</button><button class="anim-icon-button" data-notice-dismiss aria-label="Dismiss" title="Dismiss">${icon('x')}</button></div>
+        <p class="anim-format-notice-details" data-notice-text hidden></p></div>
       <div id="anim-canvas" class="anim-region"></div>
       <div id="anim-vector-canvas" class="anim-region" hidden></div>
     </section>
@@ -262,6 +269,8 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
   // LIGHT_TABLE, kept per browser.
   let lightTable = 'shown';
   try { const stored = storage?.getItem(LIGHT_TABLE_KEY);if (LIGHT_TABLE.includes(stored)) lightTable = stored; } catch {}
+  let parentShown = true;
+  try { parentShown = storage?.getItem(PARENT_CONTEXT_KEY) !== 'false'; } catch {}
   // The cel a stroke is painting into while it shows nothing in the
   // document (6.3), {edge, layer, step, id}, or null.
   let pending = null;
@@ -516,6 +525,33 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
       try { storage?.setItem(LIGHT_TABLE_KEY, value); } catch {}
       notify('layers');
     },
+    // Whether a subgraph entered through a clip shows the parent's picture
+    // behind it, kept per browser.
+    get parentShown() { return parentShown; },
+    setParentShown(value) {
+      if (Boolean(value) === parentShown) return;
+      parentShown = Boolean(value);
+      try { storage?.setItem(PARENT_CONTEXT_KEY, String(parentShown)); } catch {}
+      notify('layers');
+    },
+    // The parent's picture behind a subgraph entered through a clip layer
+    // (6.6), {surface, matrix, opacity}, or null: the composite of the graph
+    // it was entered from at the step it was left at, without that clip and
+    // the layers whose eye is off, and the clip's world matrix there, which
+    // maps the subgraph's canvas onto the parent's. Null at the main graph,
+    // when turned off, or when the clip's matrix cannot be inverted.
+    parentContext() {
+      if (!open || !parentShown || path.length < 2) return null;
+      const {graph: id, layer: via} = path.at(-1), parentId = path.at(-2).graph, place = places.get(parentId);
+      const parent = graphById(open.doc, parentId), layer = parent && layerById(parent, via), edge = place && edgeById(open.doc, place.edge);
+      if (id !== session.graph || !layer || !edge || !parent.edges.includes(edge)) return null;
+      const step = Math.max(0, Math.min(edge.steps - 1, place.step)), parameters = session.graphParameters(parentId);
+      const matrix = worldMatrix(open.doc, parent, layer, edge, step, parameters);
+      if (!(Math.abs(matrix[0] * matrix[3] - matrix[1] * matrix[2]) > 1e-9)) return null;
+      const hidden = [via, ...parent.layers.filter(other => !session.layerView(other.id, parentId).shown).map(other => other.id)];
+      const surface = session.composite({graph: parentId, edge: edge.id, step, view: {active: null, others: 'shown', guides: false, hidden}});
+      return surface && {surface, matrix, opacity: PARENT_OPACITY};
+    },
     // The exact composite (S12, S8) of a step as a surface, or null: of
     // `step` (default the selected one) of `edge` (default the active edge)
     // of `graph` (default the graph on show) at `parameters` (default the
@@ -655,16 +691,16 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
   // Components mounted into `regions`; each may implement update(event),
   // handleKey(event) and destroy().
   const parts = [];
-  // Play graph plays the main graph, so it leaves a subgraph first.
+  // Play graph plays the graph on show: the main graph or a subgraph.
   const graph = createAnimationGraph({parent: regions.graph, details: regions.details, session,
-    onPlayGraph: () => { if (!preview.active && session.graph !== 0) session.setGraph(0);preview.toggle(); }});
+    onPlayGraph: () => preview.toggle()});
   // The timeline asks before the canvas, so its keys (, . N O) are not tool keys.
   const timeline = createAnimationTimeline({parent: regions.timeline, session, storage, onGhostsChange: () => canvas.draw(), onError,
     onTween: mode => canvas.tween(mode)});
   // A tap on Space pauses the graph preview while it runs, otherwise it plays
   // the selected edge.
   const canvas = createAnimationCanvas({parent: regions.canvas, session, onInteract: () => timeline.stop(),
-    onTogglePlay: () => preview.active ? preview.togglePause() : timeline.togglePlay(), ghosts: () => timeline.ghosts(),
+    onTogglePlay: () => preview.active ? preview.togglePause() : timeline.togglePlay(), ghosts: () => timeline.ghosts({places: true}),
     ghostStyle: () => timeline.onion, storage});
   // The vector components, {canvas, panel, timeline}, once a vector
   // animation has been opened.
@@ -944,11 +980,18 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
   }
   // The format notice (6.10) under the document header, with a button for
   // Duplicate as flattened; `text` null hides it.
+  // One line; "details" shows the whole text below it.
   function showNotice(text, target = null) {
     noticeKey = text ? keyOf(target) : null;
     noticeBox.hidden = !text;
     noticeBox.querySelector('[data-notice-text]').textContent = text ?? '';
+    showNoticeDetails(false);
   }
+  function showNoticeDetails(shown) {
+    noticeBox.querySelector('[data-notice-text]').hidden = !shown;
+    noticeBox.querySelector('[data-notice-details]').setAttribute('aria-expanded', String(shown));
+  }
+  noticeBox.querySelector('[data-notice-details]').onclick = () => showNoticeDetails(noticeBox.querySelector('[data-notice-text]').hidden);
   noticeBox.querySelector('[data-notice-dismiss]').onclick = () => showNotice(null);
   noticeBox.querySelector('[data-notice-flat]').onclick = async () => {
     const item = open && items.find(entry => keyOf(entry) === keyOf(open));

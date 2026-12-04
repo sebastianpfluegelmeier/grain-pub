@@ -16,7 +16,7 @@ import {newDrawingAt, useDrawing, makeUnique, linkToPrevious, holdBy, splitHold,
 import {LIGHT_TABLE} from './anim-composite.js';
 import {setParent, bakeTransform, simplifyKeys, setKeyCurves, deleteKeys, CURVE_PRESETS, PROPERTY_NAMES} from './anim-motion.js';
 import {createDopeSheet, TOUCH_HOLD_MS} from './anim-dopesheet.js';
-import {makeSubgraph, setClipEdge, clipEdgeLabel} from './anim-subgraphs.js';
+import {makeSubgraph, setClipEdge, clipEdgeLabel, clipUses} from './anim-subgraphs.js';
 import {GHOST_MODES, TWEEN_MODES} from './anim-paint.js';
 import {icon} from './icons.js';
 
@@ -141,12 +141,23 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     const found = stored !== undefined && list.find(entry => entry.edge === stored);
     return found ? [found] : automatic(list);
   }
-  function ghosts() {
+  // With `places` each ghost also names the edge and step it lies at, so
+  // the canvas can show the composite there (a pin: where the active layer
+  // first shows it in this graph, the active edge first).
+  function ghosts({places = false} = {}) {
     const f = frame();
     if (!onion.on || !f || !activeEdge()) return [];
     // A pinned drawing is shown as pinned, not also as a neighbour.
-    const near = onionGhosts(doc(), f.edge, f.index, {count: onion.count, before: chosen('before'), after: chosen('after'), layer: onionLayer()}).filter(ghost => !pinned.has(ghost.id));
-    return [...near, ...[...pinned].filter(id => doc().pixels.has(id)).map(id => ({id, side: 'pinned', distance: 1}))];
+    const near = onionGhosts(doc(), f.edge, f.index, {count: onion.count, before: chosen('before'), after: chosen('after'), layer: onionLayer(), places}).filter(ghost => !pinned.has(ghost.id));
+    return [...near, ...[...pinned].filter(id => doc().pixels.has(id)).map(id => ({id, side: 'pinned', distance: 1, ...(places ? pinPlace(id) : {})}))];
+  }
+  function pinPlace(id) {
+    const edge = activeEdge(), layer = onionLayer() ?? sheet.layer;
+    for (const other of [edge, ...graphOfEdge(doc(), edge.id).edges.filter(candidate => candidate !== edge)]) {
+      const step = (celsOf(other, layer) ?? []).indexOf(id);
+      if (step >= 0) return {edge: other.id, step};
+    }
+    return {};
   }
   // The drawings of the selected steps on the active layer.
   function selectedDrawings() {
@@ -388,7 +399,10 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
   }
   // The light table's three choices, for its popover and for More.
   const lightChoices = () => `<span class="anim-popover-row anim-light-choices" role="group" aria-label="Other layers on the stage"><span class="anim-light-label" aria-hidden="true">Other layers</span>${LIGHT_TABLE.map(value =>
-    choice('light-table', value, session.lightTable === value, LIGHT_LABELS[value][0], null, `${LIGHT_LABELS[value][1]} while you draw; the animation is unchanged`)).join('')}</span>`;
+    choice('light-table', value, session.lightTable === value, LIGHT_LABELS[value][0], null, `${LIGHT_LABELS[value][1]} while you draw; the animation is unchanged`)).join('')}</span>${parentChoice()}`;
+  // Inside a subgraph: whether the parent's picture shows faded behind it.
+  const parentChoice = () => session.path?.length > 1 && session.setParentShown ? `<span class="anim-popover-row anim-light-choices" role="group" aria-label="The parent graph behind this subgraph"><span class="anim-light-label" aria-hidden="true">Parent</span>${
+    choice('parent-context', 'toggle', session.parentShown, 'Behind', null, session.parentShown ? 'The parent graph shows faded behind this subgraph; tap to hide it' : 'Show the parent graph faded behind this subgraph, where the clip puts it')}</span>` : '';
   // The controls that Compact moves into More, by name.
   function moreControls() {
     const [low, high] = sheet.zoomLimits, cell = sheet.cell, light = session.lightTable;
@@ -566,7 +580,8 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
         ${item('layer-down', 'Move down', refusal(() => moveLayer(d, graphId, layer.id, index - 1)), 'Draw this layer under the one below it')}
         ${item('layer-duplicate="share"', 'Duplicate', refusal(() => duplicateLayer(d, graphId, layer.id, {drawings: 'share'})), 'A copy of this layer above it that shows the same drawings')}
         ${item('layer-duplicate="copy"', 'Duplicate drawings', refusal(() => duplicateLayer(d, graphId, layer.id, {drawings: 'copy'})), 'A copy of this layer above it with copies of its drawings, to change on their own')}
-        ${item('layer-delete', 'Delete', refusal(() => deleteLayer(d, graphId, layer.id)), 'Delete this layer and what it shows on every edge (undo brings it back)')}
+        ${item('layer-delete', 'Delete', refusal(() => deleteLayer(d, graphId, layer.id)), layer.kind === 'clip' && clipUses(d, layer.graph).length === 1
+    ? `Delete this layer and its subgraph ${graphById(d, layer.graph)?.name ?? ''}, which no other layer shows (undo brings them back)` : 'Delete this layer and what it shows on every edge (undo brings it back)')}
       </div>
       <div class="anim-layer-items" role="group" aria-label="Motion of ${text(label)}">
         <label class="anim-layer-rename" title="Parent: this layer follows the moves, turns and scales of the layer chosen">Parent to<select data-layer-parent ${can ? '' : 'disabled'}>
@@ -578,9 +593,19 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
       <div class="anim-layer-items" role="group" aria-label="Combine animations">
         ${layer.kind === 'clip' ? clipControls(d, edge, layer, can) : ''}
         ${item('layer-insert', 'Insert animation…', can ? null : 'The animation cannot be changed now', 'Copy another animation into this one as a subgraph, played by a new clip layer above this one')}
-        ${layer.kind === 'drawing' ? item('layer-make-subgraph', 'Make subgraph', refusal(() => makeSubgraph(d, graphId, layer.id)),
-          'Move this layer into a subgraph of its own, played by a clip layer in its place; the animation looks the same') : ''}
+        ${layer.kind === 'drawing' ? (() => {
+          const rows = subgraphLayers(layer.id), many = rows.length > 1;
+          return item('layer-make-subgraph', many ? `Make subgraph of ${rows.length} layers` : 'Make subgraph', refusal(() => makeSubgraph(d, graphId, rows)),
+            many ? `Move the ${rows.length} selected layers into one subgraph, played by a clip layer in their place; the animation looks the same`
+              : 'Move this layer into a subgraph of its own, played by a clip layer in its place; the animation looks the same');
+        })() : ''}
       </div>`;
+  }
+  // The layers Make subgraph takes from the layer menu of `id`: the rows the
+  // dope sheet has selected when they are several and hold `id`, else `id`.
+  function subgraphLayers(id) {
+    const rows = sheet.selection?.layers ?? [];
+    return rows.length > 1 && rows.includes(id) ? rows : [id];
   }
   // A clip layer's controls (6.6): the edge of its subgraph it plays on this
   // edge, looped from its first step, or nothing; and Enter.
@@ -757,6 +782,7 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     else if (is('[data-ripple]')) sheet.setRipple(!sheet.ripple);
     else if (is('[data-light-menu]')) togglePopover('light', 'light-menu');
     else if (is('[data-light-table]')) session.setLightTable(button.dataset.lightTable);
+    else if (is('[data-parent-context]')) session.setParentShown(!session.parentShown);
     else if (is('[data-add-layer]')) { if (popover?.kind === 'more') closePopover();addDrawingLayer(); }
     else if (is('[data-clear-cels]')) clearSelected();
     else if (is('[data-layer-shown],[data-layer-locked],[data-layer-guide],[data-layer-hide],[data-layer-up],[data-layer-down],[data-layer-duplicate],[data-layer-delete],[data-layer-simplify],[data-layer-bake],[data-layer-make-subgraph],[data-layer-enter]')) layerAction(button, from);
@@ -803,7 +829,7 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     else if (is('[data-layer-delete]')) layerEdit((doc, g) => deleteLayer(doc, g, id));
     else if (is('[data-layer-simplify]')) layerEdit(doc => simplifyKeys(doc, edge.id, id));
     else if (is('[data-layer-bake]')) layerEdit(doc => bakeTransform(doc, edge.id, id));
-    else if (is('[data-layer-make-subgraph]')) layerEdit((doc, g) => makeSubgraph(doc, g, id), {select: true});
+    else if (is('[data-layer-make-subgraph]')) layerEdit((doc, g) => makeSubgraph(doc, g, subgraphLayers(id)), {select: true});
     else if (is('[data-layer-enter]')) session.enterClip?.(id);
     else {
       layerEdit((doc, g) => moveLayer(doc, g, id, index + (is('[data-layer-up]') ? 1 : -1)));

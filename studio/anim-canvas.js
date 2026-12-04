@@ -349,7 +349,10 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   // null on an empty cel. A preview frame of null is the empty output of a
   // resting machine.
   const frameId = () => preview ? preview.frame : session.frame?.id ?? null;
-  const previewEmpty = () => Boolean(preview) && (preview.frame === null || !doc()?.pixels.has(preview.frame));
+  // Play graph names the step it plays, {graph, edge, step}, whose composite
+  // the stage shows; without one it shows the frame alone.
+  const previewPlace = () => preview && Number.isInteger(preview.step) ? preview : null;
+  const previewEmpty = () => Boolean(preview) && !previewPlace() && (preview.frame === null || !doc()?.pixels.has(preview.frame));
   // An edge's step is on show and the document may change.
   const ready = () => Boolean(doc()) && !session.readOnly && !preview && Boolean(session.frame);
   // The drawing a tool changes: the frame, when it exists.
@@ -417,14 +420,26 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     const t = {x: value('x'), y: value('y'), rotation: value('rotation'), scale_x: value('scale_x'), scale_y: value('scale_y'),
       pivot: layer.pivot ? [...layer.pivot] : [d.width / 2, d.height / 2]};
     const outer = layer.parent === null || layer.parent === undefined ? null : layerById(graph, layer.parent);
-    let data = f.id === null ? null : d.pixels.get(f.id);
-    // A clip's box goes around what its subgraph shows at this step.
+    const bounds = data => { const mask = data && drawnMask(surface(d.format, d.width, d.height, data));return mask && maskBounds(mask, d.width); };
+    const union = boxes => {
+      const found = boxes.filter(Boolean);
+      if (!found.length) return null;
+      const x = Math.min(...found.map(b => b.x)), y = Math.min(...found.map(b => b.y));
+      return {x, y, w: Math.max(...found.map(b => b.x + b.w)) - x, h: Math.max(...found.map(b => b.y + b.h)) - y};
+    };
+    // The box goes around what the layer shows at this step: its drawing,
+    // or what a clip's subgraph shows. Where that is nothing, it goes around
+    // all the layer shows on this edge (a clip: its whole loop), else the
+    // canvas, so it is never larger than the canvas.
+    let box;
     if (layer.kind === 'clip') {
-      const entry = contentOf(edge, layer.id), cel = entry?.cels[f.index];
-      if (Number.isInteger(cel)) data = session.composite({graph: layer.graph, edge: entry.edge, step: cel})?.data ?? null;
+      const entry = contentOf(edge, layer.id), cel = entry?.cels[f.index], child = entry && edgeById(d, entry.edge);
+      const shown = step => bounds(session.composite({graph: layer.graph, edge: entry.edge, step})?.data ?? null);
+      box = (Number.isInteger(cel) ? shown(cel) : null) ?? (child ? union(Array.from({length: child.steps}, (_, step) => shown(step))) : null);
+    } else {
+      box = (f.id === null ? null : bounds(d.pixels.get(f.id))) ?? union([...new Set(celsOf(edge, layer.id) ?? [])].map(id => id === null ? null : bounds(d.pixels.get(id))));
     }
-    const mask = data && drawnMask(surface(d.format, d.width, d.height, data));
-    const box = (mask && maskBounds(mask, d.width)) ?? {x: 0, y: 0, w: d.width, h: d.height};
+    box ??= {x: 0, y: 0, w: d.width, h: d.height};
     layerMemo = {key, value: {graphId, layer: layer.id, kind: layer.kind, label: layerLabel(graph, layer), edge: edge.id, step: f.index, parameters, t, box,
       parent: outer ? worldMatrix(d, graph, outer, edge, f.index, parameters) : null}};
     return layerMemo.value;
@@ -475,6 +490,12 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   function stagePixels() {
     const d = doc(), f = floatPending() ? currentFloat() : null;
     if (previewEmpty()) return blankSurface(d);
+    if (previewPlace()) {
+      const {graph, edge, step} = preview, request = {graph, edge, step}, entries = session.compositeEntries(request);
+      if (!entries) return surfaceOf(frameId()) ?? blankSurface(d);
+      if (entries.length === 1 && plainItem(entries[0])) return surfaceOf(entries[0][1]) ?? blankSurface(d);
+      return entries.length ? session.composite(request) : blankSurface(d);
+    }
     if (preview) return surfaceOf(frameId());
     if (gesture?.type === 'layer') { const moved = layerPreview(gesture);if (moved) return moved; }
     const floating = f ? surface(d.format, d.width, d.height, floatView(f).data) : null;
@@ -633,8 +654,11 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     toRGBA(s, frameImage.data);
     frameContext.putImageData(frameImage, 0, 0);
   }
-  // The onion's ghosts are the active layer's drawings, drawn as the layer
-  // is (in the layer's space when it is mapped), on an empty cel too.
+  // The onion's ghosts are what the stage shows at the ghosts' steps: the
+  // composite of the layers on show there, from the session's cache, so
+  // unchanged steps are never composited again. A stage that shows the
+  // active drawing untransformed ghosts its drawings alone, and a ghost
+  // without a step (a pin the active layer no longer shows) is its drawing.
   function currentGhosts() {
     if (preview || !doc() || !session.frame) return [];
     // A one-frame loop is its own neighbour; a ghost of the frame on show
@@ -642,22 +666,64 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     const id = frameId();
     return ghosts().filter(ghost => ghost.id !== id && doc().pixels.has(ghost.id));
   }
+  function ghostSurface(ghost, composite) {
+    if (!composite || !Number.isInteger(ghost.step)) return surfaceOf(ghost.id);
+    const request = {edge: ghost.edge, step: ghost.step, stage: true}, entries = session.compositeEntries(request);
+    if (!entries) return surfaceOf(ghost.id);
+    if (entries.length === 1 && plainItem(entries[0])) return surfaceOf(entries[0][1]) ?? blankSurface(doc());
+    return entries.length ? session.composite(request) : blankSurface(doc());
+  }
+  // Whether the ghosts are composites, drawn on the canvas rather than
+  // through the active layer's mapping.
+  let ghostsComposite = false;
   // The ghosts change only when the frame, the onion settings or a ghost's
   // pixels change, so they are composed once and cached.
   function refreshGhosts(list) {
     const d = doc();
     if (!list.length || !ensureBuffers(d)) return false;
     const style = ghostStyle() ?? {}, scale = Math.max(0, Math.min(100, style.opacity ?? 100)) / 100, mode = style.colour === 'true' ? 'true' : 'tinted';
-    const key = d.format + d.width + 'x' + d.height + ':' + paintVersion + ':' + scale + mode + ':' + list.map(g => `${g.id}/${identity(d.pixels.get(g.id))}/${g.side}/${g.distance}`).join(',');
+    ghostsComposite = stageMode().kind !== 'untransformed' || movingLayer();
+    const shown = list.map(ghost => ({ghost, surface: ghostSurface(ghost, ghostsComposite)})).filter(item => item.surface);
+    const key = d.format + d.width + 'x' + d.height + ':' + paintVersion + ':' + scale + mode + ghostsComposite + ':' + shown.map(({ghost: g, surface: from}) => `${g.id}/${identity(from.data)}/${g.side}/${g.distance}`).join(',');
     if (key === ghostKey) return true;
     ghostKey = key;
     ghostImage.data.fill(0);
     // Farther ghosts first, so nearer ones lie on top.
-    for (const ghost of [...list].sort((a, b) => b.distance - a.distance)) {
-      addGhost(ghostImage.data, surfaceOf(ghost.id), ONION_TINTS[ghost.side], (ONION_STRENGTH[ghost.distance - 1] ?? 0.15) * scale, mode);
+    for (const {ghost, surface: from} of [...shown].sort((a, b) => b.ghost.distance - a.ghost.distance)) {
+      addGhost(ghostImage.data, from, ONION_TINTS[ghost.side], (ONION_STRENGTH[ghost.distance - 1] ?? 0.15) * scale, mode);
     }
     ghostContext.putImageData(ghostImage, 0, 0);
     return true;
+  }
+  // Inside a subgraph entered through a clip, the parent's picture lies
+  // faded behind the stage (6.6), mapped by the inverse of the clip's world
+  // matrix so it lines up with the subgraph's canvas, and kept to the
+  // canvas. Its pixels are converted once per composite the session gives.
+  const contextCanvas = document.createElement('canvas');
+  let contextFor = null, contextShown = false;
+  function drawParentContext(ctx, d) {
+    const context = preview ? null : session.parentContext?.() ?? null;
+    contextShown = false;
+    if (!context) return;
+    const [a, b, c, e, tx, ty] = context.matrix, det = a * e - b * c;
+    if (contextFor !== context.surface) {
+      contextCanvas.width = d.width;contextCanvas.height = d.height;
+      const contextContext = contextCanvas.getContext?.('2d');
+      if (!contextContext) return;
+      const image = contextContext.createImageData(d.width, d.height);
+      toRGBA(context.surface, image.data);
+      contextContext.putImageData(image, 0, 0);
+      contextFor = context.surface;
+    }
+    const {x, y, k} = view;
+    ctx.save();
+    ctx.beginPath();ctx.rect(x, y, d.width * k, d.height * k);ctx.clip();
+    ctx.translate(x, y);ctx.scale(k, k);
+    ctx.transform(e / det, -c / det, -b / det, a / det, (b * ty - e * tx) / det, (c * tx - a * ty) / det);
+    ctx.globalAlpha = context.opacity;ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(contextCanvas, 0, 0, d.width, d.height);
+    ctx.restore();
+    contextShown = true;
   }
   // Draws a frame-sized canvas at the view's scale. With a whole number of
   // screen pixels per frame pixel, nearest-neighbour scaling is exact. In
@@ -738,7 +804,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
-    if (!d || (preview ? !previewEmpty() && !d.pixels.has(frameId()) : !session.frame)) return;
+    if (!d || (preview ? !previewEmpty() && !previewPlace() && !d.pixels.has(frameId()) : !session.frame)) return;
     refreshFrame();
     const list = currentGhosts(), hasGhosts = refreshGhosts(list);
     const {x, y, k} = view, w = d.width * k, h = d.height * k;
@@ -762,9 +828,11 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     // A Field is opaque everywhere, so its ghosts go over the frame; in the
     // other formats they show through the transparent parts, under it.
     const ghostsOnTop = d.format === 'field';
-    if (hasGhosts && !ghostsOnTop) { layerSpace();drawPixels(ctx, ghostCanvas, x, y, w, h, k * dpr);ctx.restore(); }
+    drawParentContext(ctx, d);
+    const ghostSpace = () => ghostsComposite ? ctx.save() : layerSpace();
+    if (hasGhosts && !ghostsOnTop) { ghostSpace();drawPixels(ctx, ghostCanvas, x, y, w, h, k * dpr);ctx.restore(); }
     drawPixels(ctx, frameCanvas, x, y, w, h, k * dpr);
-    if (hasGhosts && ghostsOnTop) { layerSpace();ctx.globalAlpha = 0.8;drawPixels(ctx, ghostCanvas, x, y, w, h, k * dpr);ctx.globalAlpha = 1;ctx.restore(); }
+    if (hasGhosts && ghostsOnTop) { ghostSpace();ctx.globalAlpha = 0.8;drawPixels(ctx, ghostCanvas, x, y, w, h, k * dpr);ctx.globalAlpha = 1;ctx.restore(); }
     const hairline = 1 / dpr;
     if (k >= GRID_SCALE) {
       ctx.fillStyle = token('--anim-grid', 'rgba(128, 128, 128, 0.35)');
@@ -2581,7 +2649,8 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     setPreview(frame) {
       cancelGesture();
       settleFloat();
-      preview = frame === null || frame === undefined ? null : typeof frame === 'object' ? {frame: frame.frame ?? null} : {frame};
+      preview = frame === null || frame === undefined ? null : typeof frame === 'object'
+        ? {frame: frame.frame ?? null, ...(Number.isInteger(frame.step) ? {graph: frame.graph ?? 0, edge: frame.edge, step: frame.step} : {})} : {frame};
       renderedOptions = '';
       draw();
     },
@@ -2590,15 +2659,18 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     get drawing() { return Boolean(gesture) && !['pan', 'marquee', 'pick', 'lasso', 'corner', 'handle', 'layer'].includes(gesture.type); },
     // The frame id on show, or null for nothing or the empty output.
     get shownFrame() { return previewEmpty() ? null : frameId(); },
-    // What the stage shows (6.3): {mode, pixels, notice}, where `mode` is
-    // 'identity', 'mapped' or 'untransformed' (how the active layer maps),
-    // `pixels` the surface drawn under the overlays, and `notice` the line
-    // shown over the stage, or null without a step on show.
+    // What the stage shows (6.3): {mode, pixels, notice, context, onion},
+    // where `mode` is 'identity', 'mapped' or 'untransformed' (how the active
+    // layer maps), `pixels` the surface drawn under the overlays, `notice`
+    // the line shown over the stage, `context` whether the last paint drew
+    // the parent graph behind a subgraph and `onion` the ghosts' RGBA pixels
+    // (null without ghosts); null without a step on show.
     get stage() {
       const d = doc();
       if (!d || (!preview && !session.frame)) return null;
       renderNotice();
-      return {mode: stageMode().kind, pixels: stagePixels(), notice: notice.hidden ? '' : notice.querySelector('[data-notice-text]').textContent};
+      return {mode: stageMode().kind, pixels: stagePixels(), notice: notice.hidden ? '' : notice.querySelector('[data-notice-text]').textContent, context: contextShown,
+        onion: refreshGhosts(currentGhosts()) && ghostImage ? ghostImage.data.slice() : null};
     },
     draw,
     destroy() {

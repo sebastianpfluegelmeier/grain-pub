@@ -1001,7 +1001,11 @@ export function duplicateLayer(doc, graphId, layerId, {drawings = 'share'} = {})
 // only layer and for its only drawing layer that is not a guide, and while
 // other layers name it as their parent or copy it; the refusal names them.
 // Its drawings stay in `doc.pixels` for undo, as a deleted edge's do; the
-// encoder drops drawings no cel shows.
+// encoder drops drawings no cel shows. A clip or live layer that was the
+// last to show its subgraph takes the subgraph with it, and the subgraphs
+// only that one showed, with the drawings nothing else shows, in the same
+// undo step. Returns {layer}, with `graphs` the ids of the subgraphs
+// removed when there are any.
 export function deleteLayer(doc, graphId, layerId) {
   return documentEdit(doc, 'Delete layer', d => {
     const graph = layerGraph(d, graphId), layer = needLayer(graph, layerId), label = layerLabel(graph, layer);
@@ -1011,21 +1015,42 @@ export function deleteLayer(doc, graphId, layerId) {
     if (children.length) fail(`${label} is the parent of ${labels(graph, children)}; give ${children.length > 1 ? 'them' : 'it'} another parent first`);
     const copies = graph.layers.filter(other => other.kind === 'copy' && other.source === layerId);
     if (copies.length) fail(`${label} is copied by ${labels(graph, copies)}; delete ${copies.length > 1 ? 'those layers' : 'that layer'} first`);
-    const edges = edgesWith(graph, layerId);
+    const edges = edgesWith(graph, layerId), gone = orphanedGraphs(d, layer);
+    const drawings = gone.size ? [...drawingUses(d)].filter(([, uses]) => uses.every(use => gone.has(use.graph))).map(([id]) => id) : [];
     if (graph === d) {
       // Deleting the second layer can bring the file back to format 1, which
       // holds at most 1 MiB of metadata.
-      const next = {...d, layers: d.layers.filter(other => other !== layer), edges: d.edges.map(edge => ({...edge, content: edge.content.filter(entry => entry.layer !== layerId)}))};
+      const next = {...d, layers: d.layers.filter(other => other !== layer), edges: d.edges.map(edge => ({...edge, content: edge.content.filter(entry => entry.layer !== layerId)})),
+        graphs: (d.graphs ?? []).filter(other => !gone.has(other.id))};
       const fault = metadataFault(next);
       if (fault) fail(fault);
     }
-    return {edges, apply: () => {
+    return {edges: gone.size ? null : edges, frames: drawings, apply: () => {
       graph.layers.splice(graph.layers.indexOf(layer), 1);
       for (const edgeId of edges) {
         const edge = edgeById(d, edgeId);
         edge.content.splice(edge.content.findIndex(entry => entry.layer === layerId), 1);
       }
-      return {layer: layerId};
+      if (gone.size) d.graphs = d.graphs.filter(other => !gone.has(other.id));
+      for (const id of drawings) d.pixels.delete(id);
+      return gone.size ? {layer: layerId, graphs: [...gone]} : {layer: layerId};
     }};
   });
+}
+
+// The subgraphs no layer shows once `layer` is gone: the one it shows as a
+// clip or live layer when no other layer does, and in turn the subgraphs
+// only those showed.
+function orphanedGraphs(doc, layer) {
+  const gone = new Set(), shows = (other, id) => (other.kind === 'clip' || other.kind === 'live') && other.graph === id;
+  const pending = shows(layer, layer.graph) ? [layer.graph] : [];
+  while (pending.length) {
+    const id = pending.pop(), sub = graphById(doc, id);
+    if (!sub || sub === doc || gone.has(id)) continue;
+    const used = allGraphs(doc).some(other => (other === doc || !gone.has(other.id)) && (other.layers ?? []).some(candidate => candidate !== layer && shows(candidate, id)));
+    if (used) continue;
+    gone.add(id);
+    for (const inner of sub.layers) if (shows(inner, inner.graph)) pending.push(inner.graph);
+  }
+  return gone;
 }

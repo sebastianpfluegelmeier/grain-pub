@@ -184,48 +184,60 @@ export function insertAnimation(doc, other, {graph: graphId = 0, at, name = 'cli
   });
 }
 
-// Make subgraph (6.6) for one drawing layer: a new subgraph gets the layer,
-// the states its content's edges join and, for each edge of the graph where
-// the layer shows something, an edge with the same ends, flags, steps and
-// that content (cels, keys and hidden). A clip layer takes the layer's place
-// and parent and plays each of those edges step for step, so every step
-// looks the same; the layer itself goes. Refused for other kinds of layers,
-// a layer that is a parent or is copied, and one without content.
-// Returns {layer, index, graph}.
+// Make subgraph (6.6) for one drawing layer, or several next to each other
+// (`layerId` a list): a new subgraph gets the layers, the states their
+// content's edges join and, for each edge of the graph where one of them
+// shows something, an edge with the same ends, flags, steps and that content
+// (cels, keys and hidden). A clip layer takes the layers' place and their
+// common parent outside them and plays each of those edges step for step,
+// so every step looks the same; the layers themselves go. A parent among
+// the layers stays their parent inside. Refused for other kinds of layers
+// and guides, layers that are not next to each other or have different
+// parents outside, a layer that is a parent or is copied outside them, and
+// layers without content. Returns {layer, index, graph}.
 export function makeSubgraph(doc, graphId, layerId) {
+  const ids = [...new Set([].concat(layerId))];
   return documentEdit(doc, 'Make subgraph', d => {
-    const graph = needGraph(d, graphId), layer = layerById(graph, layerId) ?? fail(`Layer ${layerId} does not exist`), label = layerLabel(graph, layer);
-    if (layer.kind !== 'drawing' || layer.guide) fail('Make subgraph works on a drawing layer that is not a guide');
-    const children = graph.layers.filter(other => other.parent === layer.id).map(other => layerLabel(graph, other));
-    if (children.length) fail(`${label} is the parent of ${children.join(', ')}; give ${children.length > 1 ? 'them' : 'it'} another parent first`);
-    const copies = graph.layers.filter(other => other.kind === 'copy' && other.source === layer.id).map(other => layerLabel(graph, other));
-    if (copies.length) fail(`${label} is copied by ${copies.join(', ')}; delete ${copies.length > 1 ? 'those layers' : 'that layer'} first`);
-    const shown = graph.edges.filter(edge => contentOf(edge, layer.id));
-    if (!shown.length) fail(`${label} shows nothing on any edge yet, so there is nothing to put in a subgraph`);
+    const graph = needGraph(d, graphId);
+    const chosen = ids.map(id => layerById(graph, id) ?? fail(`Layer ${id} does not exist`)).sort((a, b) => graph.layers.indexOf(a) - graph.layers.indexOf(b));
+    const inside = new Set(chosen.map(layer => layer.id)), many = chosen.length > 1;
+    const label = many ? `${chosen.length} layers` : layerLabel(graph, chosen[0]), names = list => list.map(other => layerLabel(graph, other)).join(', ');
+    if (!chosen.length) fail('Select a layer first');
+    if (chosen.some(layer => layer.kind !== 'drawing' || layer.guide)) fail(many ? 'Make subgraph works on drawing layers that are not guides' : 'Make subgraph works on a drawing layer that is not a guide');
+    const index = graph.layers.indexOf(chosen[0]);
+    if (chosen.some((layer, at) => graph.layers.indexOf(layer) !== index + at)) fail('Make subgraph works on layers next to each other; move them together first');
+    const children = graph.layers.filter(other => !inside.has(other.id) && inside.has(other.parent));
+    if (children.length) fail(`${many ? 'These layers are' : `${label} is`} the parent of ${names(children)}; give ${children.length > 1 ? 'them' : 'it'} another parent first`);
+    const copies = graph.layers.filter(other => !inside.has(other.id) && other.kind === 'copy' && inside.has(other.source));
+    if (copies.length) fail(`${many ? 'These layers are' : `${label} is`} copied by ${names(copies)}; delete ${copies.length > 1 ? 'those layers' : 'that layer'} first`);
+    const outer = [...new Set(chosen.filter(layer => !inside.has(layer.parent)).map(layer => layer.parent ?? null))];
+    if (outer.length > 1) fail('These layers have different parents outside them; give them the same parent first');
+    const shown = graph.edges.filter(edge => chosen.some(layer => contentOf(edge, layer.id)));
+    if (!shown.length) fail(`${many ? 'These layers show' : `${label} shows`} nothing on any edge yet, so there is nothing to put in a subgraph`);
     const id = nextGraphId(d);
     if (id > MAX_GRAPH_ID) fail('This animation has used all subgraph ids; duplicate the file to start numbering again');
     if (d.nextEdgeId + shown.length - 1 > MAX_EDGE_ID) fail('This animation has used all edge ids; duplicate the file to start numbering again');
-    const name = graphName(d, label), nodes = new Set(shown.flatMap(edge => [edge.from, edge.to]));
-    const edgeIds = new Map(shown.map((edge, index) => [edge.id, d.nextEdgeId + index]));
+    const top = chosen.at(-1), name = graphName(d, layerLabel(graph, top)), nodes = new Set(shown.flatMap(edge => [edge.from, edge.to]));
+    const edgeIds = new Map(shown.map((edge, at) => [edge.id, d.nextEdgeId + at]));
     const sub = {
       id, name, parameters: [],
-      layers: [{...structuredClone(layer), parent: null}],
+      layers: chosen.map(layer => ({...structuredClone(layer), parent: inside.has(layer.parent) ? layer.parent : null})),
       nodes: graph.nodes.filter(node => nodes.has(node.id)).map(({id: node, name: nodeName, x, y}) => ({id: node, name: nodeName, x, y})),
       edges: shown.map(edge => ({id: edgeIds.get(edge.id), name: edge.name, from: edge.from, to: edge.to, bidirectional: edge.bidirectional,
-        cancelable: edge.cancelable, steps: edge.steps, content: [structuredClone(contentOf(edge, layer.id))]})),
-      nextNodeId: Math.max(0, ...[...nodes].map(node => node + 1)), nextLayerId: layer.id + 1, origin: null,
+        cancelable: edge.cancelable, steps: edge.steps, content: chosen.filter(layer => contentOf(edge, layer.id)).map(layer => structuredClone(contentOf(edge, layer.id)))})),
+      nextNodeId: Math.max(0, ...[...nodes].map(node => node + 1)), nextLayerId: Math.max(...chosen.map(layer => layer.id)) + 1, origin: null,
     };
-    const clip = {...clipLayer(nextLayerId(graph), layer.name, id), parent: layer.parent};
-    const index = graph.layers.indexOf(layer);
+    const clip = {...clipLayer(nextLayerId(graph), top.name, id), parent: outer[0]};
     return {edges: null, apply: () => {
       d.graphs = [...(d.graphs ?? []), sub];
       d.nextGraphId = id + 1;
       d.nextEdgeId += shown.length;
-      graph.layers.splice(index, 1, clip);
+      graph.layers.splice(index, chosen.length, clip);
       graph.nextLayerId = clip.id + 1;
       for (const edge of shown) {
-        const at = edge.content.findIndex(entry => entry.layer === layer.id);
-        edge.content.splice(at, 1, {layer: clip.id, hidden: false, tracks: {}, cels: Array.from({length: edge.steps}, (_, step) => step),
+        const at = edge.content.findIndex(entry => inside.has(entry.layer));
+        edge.content = edge.content.filter(entry => !inside.has(entry.layer));
+        edge.content.splice(at, 0, {layer: clip.id, hidden: false, tracks: {}, cels: Array.from({length: edge.steps}, (_, step) => step),
           edge: edgeIds.get(edge.id), generator: loopGenerator(edge.steps)});
       }
       return {layer: clip.id, index, graph: id};

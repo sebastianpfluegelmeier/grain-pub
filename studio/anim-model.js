@@ -1521,26 +1521,41 @@ export function neighbourEdges(doc, edgeId, {layer} = {}) {
 // one of them gives its cel at each distance. An empty cel gives no ghost.
 // Returns [{id, side, distance}], where side is 'previous' or 'next' and
 // distance counts from 1; a frame is listed once per side, at its nearest
-// distance.
-export function onionGhosts(doc, edgeId, index, {count = 1, before = null, after = null, layer} = {}) {
+// distance. With `places` each ghost also names the edge and the step where
+// it lies, {edge, step}, so its composite can be shown.
+export function onionGhosts(doc, edgeId, index, {count = 1, before = null, after = null, layer, places = false} = {}) {
   const edge = needEdge(doc, edgeId), cels = celsOf(edge, layer ?? defaultLayerId(graphOfEdge(doc, edgeId))) ?? [], ghosts = [];
   const entries = value => value ? [].concat(value) : [];
-  // The cels where `list` changes before position `at`, nearest first.
-  const changes = (list, at) => {
+  // The cels where `list` changes before position `at`, nearest first, each
+  // {id, place} with `place(position)` its edge and step.
+  const changes = (list, at, place) => {
     const found = [];
-    for (let position = at - 1, shown = list[at]; position >= 0; position--) if (list[position] !== shown) { shown = list[position];found.push(shown); }
+    for (let position = at - 1, shown = list[at]; position >= 0; position--) if (list[position] !== shown) { shown = list[position];found.push({id: shown, position, place}); }
     return found;
   };
   const add = (side, own, others) => {
     const seen = new Set();
     for (let distance = 1; distance <= count; distance++) {
-      const ids = distance <= own.length ? [own[distance - 1]] : others.map(list => list[distance - 1]);
-      for (const id of ids) if (id !== undefined && id !== null && !seen.has(id)) { seen.add(id);ghosts.push({id, side, distance}); }
+      const hits = distance <= own.length ? [own[distance - 1]] : others.map(list => list[distance - 1]);
+      for (const hit of hits) {
+        if (!hit || hit.id === undefined || hit.id === null || seen.has(hit.id)) continue;
+        seen.add(hit.id);
+        ghosts.push(places ? {id: hit.id, side, distance, ...hit.place(hit.position)} : {id: hit.id, side, distance});
+      }
     }
   };
-  const backwards = list => list.slice().reverse(), last = cels.length - 1 - index;
-  add('previous', changes(cels, index), entries(before).map(entry => changes([...entry.cels, ...cels], entry.cels.length + index)));
-  add('next', changes(backwards(cels), last), entries(after).map(entry => changes(backwards([...cels, ...entry.cels]), entry.cels.length + last)));
+  const backwards = list => list.slice().reverse(), last = cels.length - 1 - index, n = cels.length;
+  // A step of a neighbour entry, counted in the order its cels are listed.
+  const of = (entry, at) => ({edge: entry.edge, step: entry.reversed ? entry.cels.length - 1 - at : at});
+  add('previous', changes(cels, index, position => ({edge: edgeId, step: position})), entries(before).map(entry =>
+    changes([...entry.cels, ...cels], entry.cels.length + index, position => position < entry.cels.length ? of(entry, position) : {edge: edgeId, step: position - entry.cels.length})));
+  add('next', changes(backwards(cels), last, position => ({edge: edgeId, step: n - 1 - position})), entries(after).map(entry => {
+    const total = n + entry.cels.length;
+    return changes(backwards([...cels, ...entry.cels]), entry.cels.length + last, position => {
+      const at = total - 1 - position;
+      return at < n ? {edge: edgeId, step: at} : of(entry, at - n);
+    });
+  }));
   return ghosts;
 }
 

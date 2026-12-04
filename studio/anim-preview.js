@@ -6,7 +6,7 @@
 // inputs and time and shows the result in the graph and the canvas.
 
 import {buildGraph, createMachineState, tick, structureHash, distance, currentTime, currentStep, isVector, MAX_RATE} from './anim-machine.js';
-import {nodeById, nodeLabel, celsOf} from './anim-model.js';
+import {nodeById, nodeLabel, celsOf, graphById} from './anim-model.js';
 import {icon} from './icons.js';
 
 // The defaults of the animation_graph call (section 2.2).
@@ -129,9 +129,13 @@ export function createAnimationPreview({session, graph, canvas, timeline, refere
   let requested = null;
   const placement = {...PLACEMENT_DEFAULTS};
   let player = createPlayer({seed});
-  let shown = {frame: undefined, vector: '', highlight: '', where: '', heading: ''};
+  let shown = {frame: undefined, place: '', vector: '', highlight: '', where: '', heading: ''};
 
   const doc = () => session.doc;
+  // Play graph plays the graph on show (6.9): the main graph, or the
+  // subgraph entered, with the document's drawings per second.
+  const shownGraph = () => { const d = doc();return (d && session.graph ? graphById(d, session.graph) : null) ?? d; };
+  const machineSource = () => { const d = doc(), g = shownGraph();return g === d ? d : {fps: d.fps, nodes: g.nodes, edges: g.edges}; };
   const pageHidden = () => globalThis.document?.visibilityState === 'hidden';
   const running = () => active && !paused && visible && !pageHidden();
   function message(value = '') { $('[data-preview-message]').textContent = value; }
@@ -195,9 +199,9 @@ export function createAnimationPreview({session, graph, canvas, timeline, refere
     const inputs = {...player.inputs};
     player = createPlayer({seed});
     Object.assign(player.inputs, inputs);
-    player.setGraph(d);
-    request(initialRequest(d), false);
-    shown = {frame: undefined, vector: '', highlight: '', where: '', heading: ''};
+    player.setGraph(machineSource());
+    request(initialRequest(shownGraph()), false);
+    shown = {frame: undefined, place: '', vector: '', highlight: '', where: '', heading: ''};
     message('');
     graph.setPreview({onRequest: id => request(id), panel});
     stepNow();
@@ -252,11 +256,13 @@ export function createAnimationPreview({session, graph, canvas, timeline, refere
     const position = machinePosition(player.graph, player.state);
     if (isVector(player.graph)) showVector(position);
     else {
-      // A frame the document no longer holds cannot be drawn; it shows as empty.
-      const value = frame !== null && d.pixels.has(frame) ? frame : null;
-      if (value !== shown.frame) {
-        shown.frame = value;
-        canvas.setPreview({frame: value});
+      // A frame the document no longer holds cannot be drawn; it shows as
+      // empty. The canvas shows the composite of the playing edge's step.
+      const value = frame !== null && d.pixels.has(frame) ? frame : null, step = currentStep(player.graph, player.state);
+      const place = position.edge === null || step === null ? '' : `${session.graph}:${position.edge}:${step}`;
+      if (value !== shown.frame || place !== shown.place) {
+        shown.frame = value;shown.place = place;
+        canvas.setPreview(place ? {frame: value, graph: session.graph, edge: position.edge, step} : {frame: value});
       }
     }
     const highlight = {node: position.node, edge: position.edge, requested: position.requested, reversed: position.reversed};
@@ -281,7 +287,7 @@ export function createAnimationPreview({session, graph, canvas, timeline, refere
   // Plain sentences for where the machine is, what it plays and where it is
   // heading. Names are wrapped so they keep their case.
   function describe() {
-    const d = doc(), g = player.graph, state = player.state;
+    const d = shownGraph(), g = player.graph, state = player.state;
     const name = index => `<span class="anim-name">${text(nodeLabel(g.nodes[index]))}</span>`;
     if (!d.nodes.length) return {where: 'This animation has no states yet. Add one to preview it.', heading: ''};
     const position = state.position;
@@ -357,7 +363,8 @@ export function createAnimationPreview({session, graph, canvas, timeline, refere
   // arguments at their defaults left out, or null without an asset or a state.
   function callText() {
     const d = doc(), path = reference();
-    if (!d || !path) return null;
+    // The call plays the main graph; a subgraph has none of its own.
+    if (!d || !path || shownGraph() !== d) return null;
     const machineRequest = player.state.request;
     const state = (requested !== null && nodeById(d, requested)) || (machineRequest !== null ? player.graph.nodes[machineRequest] : null);
     if (!state) return null;
@@ -435,9 +442,11 @@ export function createAnimationPreview({session, graph, canvas, timeline, refere
     if (['open', 'close', 'reload'].includes(event.reason) || !doc()) { stop();return; }
     // A slider only changes what is drawn; the machine stays where it is.
     if (event.reason === 'parameters') { if (isVector(player.graph)) show(null);renderControls();return; }
+    // Showing another graph plays that one from the start.
+    if (event.reason === 'graph') { stop();start();return; }
     if (!['edit', 'undo', 'redo', 'rename'].includes(event.reason)) return;
-    player.setGraph(doc());
-    shown.frame = undefined;shown.vector = '';
+    player.setGraph(machineSource());
+    shown.frame = undefined;shown.place = '';shown.vector = '';
     stepNow();
     renderControls();
   }

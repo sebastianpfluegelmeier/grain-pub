@@ -225,11 +225,13 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     selection = {edge: frame().edge, anchor: {layer: cell.layer, step: run.start}, focus: {layer: cell.layer, step: run.end}};
     place(cell.layer, cell.step);
   }
-  function activate(layer) {
+  // With `keep` the selection stays (a layer menu opened on a selected row,
+  // for Make subgraph of the selected layers).
+  function activate(layer, {keep = false} = {}) {
     if (!layerById(graph(), layer)) return;
     quiet = true;
     try { session.selectLayer(layer); } finally { quiet = false; }
-    collapse();
+    if (!keep) collapse();
     render();onChange();
   }
   // Records an edit `make()` returns (anim-cels.js) as one undo step, and
@@ -365,14 +367,17 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
         title="${view.locked ? `${name} is locked; tap to paint on it again` : `Lock ${name}, so nothing paints on it`}">${icon(view.locked ? 'lock-simple' : 'lock-simple-open')}</button>`;
   }
   const menuButton = name => `<button type="button" class="anim-icon-button" data-layer-menu aria-haspopup="true" aria-label="Layer menu of ${name}" title="Layer menu: name, eye and lock, guide, hide on this edge, order, duplicate, delete">${icon('dots-three-vertical')}</button>`;
-  // Gives every run's thumbnail slot its own canvas, a copy of its drawing's
-  // backing canvas, and copies it again where that was redrawn since.
+  // Gives every run's thumbnail slot its own canvas, a copy of the backing
+  // canvas of what the stage shows at the run's first step (the composite of
+  // the layers whose eye is on, from the session's cache, so unchanged steps
+  // cost a lookup), and copies it again where that was redrawn since.
   function fillThumbs(e) {
-    const d = doc(), check = !playing() && e.steps * (d.width * d.height * 4) <= THUMB_CHECK_BYTES, entries = new Map();
+    const d = doc(), entries = new Map();
     for (const slot of grid.querySelectorAll('[data-thumb]')) {
-      const id = Number(slot.dataset.thumb);
-      if (!entries.has(id)) entries.set(id, thumbEntry(id, check));
-      const entry = entries.get(id), canvas = slot.firstElementChild ?? slot.appendChild(document.createElement('canvas'));
+      const step = Number(slot.dataset.step), shown = stepSurface(e, step);
+      const key = shown ?? Number(slot.dataset.thumb);
+      if (!entries.has(key)) entries.set(key, shown ? compositeThumb(shown, d) : thumbEntry(key, !playing() && e.steps * (d.width * d.height * 4) <= THUMB_CHECK_BYTES));
+      const entry = entries.get(key), canvas = slot.firstElementChild ?? slot.appendChild(document.createElement('canvas'));
       if (copied.get(canvas) === entry) continue;
       canvas.width = entry.canvas.width;canvas.height = entry.canvas.height;
       try { canvas.getContext?.('2d')?.drawImage(entry.canvas, 0, 0); } catch {}
@@ -389,7 +394,7 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
       if (run.id === null) return `<div class="anim-run empty" ${place} title="Empty, ${steps}"></div>`;
       const pin = pins.has(run.id);
       const title = `Drawing ${run.number}, ${steps}${run.shared ? `, also shown at ${run.places} other place${run.places === 1 ? '' : 's'}` : ''}${pin ? ', pinned' : ''}`;
-      const thumb = count >= 2 ? `<span class="anim-run-thumb anim-checker" data-thumb="${run.id}" style="aspect-ratio:${d.width} / ${d.height}"></span>` : '';
+      const thumb = count >= 2 ? `<span class="anim-run-thumb anim-checker" data-thumb="${run.id}" data-step="${run.start}" style="aspect-ratio:${d.width} / ${d.height}"></span>` : '';
       return `<div class="anim-run${run.shared ? ' shared' : ''}${pin ? ' pinned' : ''}" ${place} data-id="${run.id}" title="${title}">${thumb}<span class="anim-run-number">${run.number}</span></div>`;
     }).join('');
   }
@@ -485,6 +490,27 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     }
   }
 
+  // The composite a thumbnail shows at a step: every layer whose eye is on,
+  // guides at half strength, without the light table; null when the session
+  // gives none (a single drawing then shows alone).
+  function stepSurface(e, step) {
+    if (!Number.isInteger(step) || !session.composite || (graph()?.layers.length ?? 1) < 2) return null;
+    const hidden = layers().filter(layer => !session.layerView(layer.id, graphId()).shown).map(layer => layer.id);
+    return session.composite({edge: e.id, step, view: {active: null, others: 'shown', guides: true, hidden}}) ?? null;
+  }
+  // The backing canvas of a composite's thumbnail, kept while the cache
+  // gives the same surface (it never changes a surface it gave).
+  const composed = new WeakMap();
+  function compositeThumb(shown, d) {
+    let entry = composed.get(shown);
+    if (!entry) {
+      const scale = Math.min(1, THUMB_PIXELS / Math.max(d.width, d.height)), canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(d.width * scale));canvas.height = Math.max(1, Math.round(d.height * scale));
+      entry = {canvas};
+      if (drawThumb(canvas, d, shown.data)) composed.set(shown, entry);
+    }
+    return entry;
+  }
   // The backing canvas of a drawing's thumbnail, redrawn when it is stale.
   function thumbEntry(id, check) {
     const d = doc(), data = d.pixels.get(id);
@@ -724,7 +750,7 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
   // Opens the layer menu of a layer, which becomes active, beside its header.
   function layerMenu(layer) {
     onStop();
-    if (layer !== activeId()) activate(layer);
+    if (layer !== activeId()) activate(layer, {keep: bounds().layers.includes(layer)});
     const header = grid.querySelector(`[data-sheet-header][data-layer="${layer}"]`), box = header?.getBoundingClientRect();
     mark();
     onLayerMenu({x: box?.left ?? 0, y: box?.top ?? 0, layer});
