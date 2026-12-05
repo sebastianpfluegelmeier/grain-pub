@@ -908,3 +908,28 @@ label.anim-property { flex-direction: row; color: var(--text); }
   .anim-canvas .anim-colour-panel .anim-colour-current { width: 34px; height: 34px; }
   .anim-canvas .anim-colour-panel .anim-colour-second { left: 20px; top: 12px; width: 34px; height: 34px; }
 }
+/* Parameters (6.8): the header button and its panel, with the parameters
+   of the graph on show and the active layer's assignments. */
+.anim-parameters-open { display: inline-flex; align-items: center; gap: 2px; width: auto; }
+.anim-parameters-open[aria-expanded="true"] { color: var(--accent); }
+.anim-parameters-count { font-size: 11px; }
+.anim-parameters-menu { width: 300px; max-width: calc(100vw - 16px); overflow: auto; display: flex; flex-direction: column; gap: 8px; }
+.anim-parameters-menu[hidden] { display: none; }
+.anim-parameters-close { position: absolute; top: 2px; right: 2px; }
+.anim-parameters-graph .anim-vector-head { padding-right: 36px; }
+.anim-parameters-menu [data-parameters-message]:empty { display: none; }
+.anim-parameters-menu h4 { margin: 4px 0; }
+@media (pointer: coarse) {
+  .anim-parameters-count { font-size: 13px; }
+  .anim-parameters-menu { width: 340px; }
+  .anim-parameters-close { min-width: 44px; min-height: 44px; }
+  .anim-parameters-graph .anim-vector-head { padding-right: 48px; }
+}
+/* A live layer's row (6.7): bars named after the edge the subgraph plays,
+   as simulateEdge shows it; a tick where that edge starts again. */
+.anim-live-run { border-style: dashed; }
+/* Play graph's status line of each live child (6.9), deeper ones indented. */
+.anim-preview-children { margin: 0; padding: 0; list-style: none; font-size: 12px; }
+.anim-preview-children li { padding-left: calc(var(--depth, 0) * 14px); line-height: 1.5; }
+.anim-preview-parameters { display: flex; flex-direction: column; gap: 4px; }
+.anim-preview-parameters[hidden] { display: none; }

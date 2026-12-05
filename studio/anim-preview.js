@@ -6,7 +6,11 @@
 // inputs and time and shows the result in the graph and the canvas.
 
 import {buildGraph, createMachineState, tick, structureHash, distance, currentTime, currentStep, isVector, MAX_RATE} from './anim-machine.js';
-import {nodeById, nodeLabel, celsOf, graphById} from './anim-model.js';
+import {nodeById, nodeLabel, celsOf, graphById, allGraphs, isVectorDocument} from './anim-model.js';
+import {tickTree, drawEntries} from './anim-layers.js';
+import {childStatus} from './anim-live.js';
+import {sliderStep} from './anim-vector-parameters.js';
+import {sliderRange} from './anim-vector.js';
 import {icon} from './icons.js';
 
 // The defaults of the animation_graph call (section 2.2).
@@ -35,21 +39,28 @@ export function shownFrame(graph, state) {
 
 // The stepping core, without the DOM: the machine state, the call's inputs
 // and the graph built from the document. `step(dt)` is one rendered frame.
+// With a tree ({anim, graph}: a pixel document with live layers and the id
+// of the graph it plays), the machine runs with its children (S9 tickTree)
+// at the parameter values `parameters`, and `entries()` gives what it shows
+// (S7).
 export function createPlayer({seed = PREVIEW_SEED} = {}) {
-  let graph = buildGraph({fps: 1, nodes: [], edges: []}), hash = structureHash(graph);
+  let graph = buildGraph({fps: 1, nodes: [], edges: []}), hash = structureHash(graph), tree = null;
   let state = createMachineState(seed);
   const inputs = {state: null, ...CALL_DEFAULTS};
   return {
     inputs,
+    parameters: {},
     get graph() { return graph; },
     get state() { return state; },
+    get tree() { return tree; },
     // Takes a new graph (an editor document). As in the runtime
     // (rule 11), a change of structure restarts the machine and a change of
-    // pixels, names, positions or fps keeps it. Returns true on a restart.
-    setGraph(source) {
+    // pixels, names, positions or fps keeps it; tickTree restarts a child
+    // alone when its own graph changed (S11). Returns true on a restart.
+    setGraph(source, nextTree = null) {
       const next = buildGraph(source), nextHash = structureHash(next);
       const restarted = nextHash !== hash;
-      graph = next;hash = nextHash;
+      graph = next;hash = nextHash;tree = nextTree;
       if (restarted) state = createMachineState(seed);
       return restarted;
     },
@@ -58,9 +69,11 @@ export function createPlayer({seed = PREVIEW_SEED} = {}) {
     // Advances one rendered frame of `dt` seconds and returns the frame id to
     // show, or null for the empty output and on vector edges.
     step(dt) {
-      state = tick(graph, state, inputs, dt).state;
+      state = tree ? tickTree(tree.anim, tree.graph, state, inputs, dt, this.parameters) : tick(graph, state, inputs, dt).state;
       return shownFrame(graph, state);
     },
+    // The entries the tree shows now (S7), or null without a tree.
+    entries() { return tree ? drawEntries(tree.anim, state, this.parameters, tree.graph) : null; },
     // Seconds on the playing vector edge in its own direction, or null.
     get time() { return currentTime(graph, state); },
   };
@@ -104,8 +117,10 @@ export function createAnimationPreview({session, graph, canvas, timeline, refere
     <div class="anim-preview-state">
       <p data-preview-where></p>
       <p data-preview-heading role="status" aria-live="polite"></p>
+      <ul class="anim-preview-children" data-preview-children aria-label="Live subgraphs"></ul>
       <p class="anim-preview-message" data-preview-message role="status" aria-live="polite"></p>
     </div>
+    <div class="anim-preview-parameters" data-preview-parameters hidden></div>
     <div class="anim-preview-controls">
       <label class="anim-preview-range" title="Picks between parallel transitions of different lengths: 1 plays the shortest, 0 the longest. Loops ignore it.">Urgency
         <input type="range" data-preview-urgency min="0" max="1" step="0.05" value="${CALL_DEFAULTS.urgency}"><output data-preview-urgency-value>${literal(CALL_DEFAULTS.urgency)}</output></label>
@@ -129,13 +144,21 @@ export function createAnimationPreview({session, graph, canvas, timeline, refere
   let requested = null;
   const placement = {...PLACEMENT_DEFAULTS};
   let player = createPlayer({seed});
-  let shown = {frame: undefined, place: '', vector: '', highlight: '', where: '', heading: ''};
+  let shown = {frame: undefined, place: '', vector: '', highlight: '', where: '', heading: '', children: ''};
 
   const doc = () => session.doc;
   // Play graph plays the graph on show (6.9): the main graph, or the
   // subgraph entered, with the document's drawings per second.
   const shownGraph = () => { const d = doc();return (d && session.graph ? graphById(d, session.graph) : null) ?? d; };
   const machineSource = () => { const d = doc(), g = shownGraph();return g === d ? d : {fps: d.fps, nodes: g.nodes, edges: g.edges}; };
+  // A pixel document with live layers plays as a tree (6.9): the children
+  // run on, and the stage shows the tree's entries.
+  const treeOf = () => {
+    const d = doc();
+    if (!d || isVectorDocument(d) || !allGraphs(d).some(graph => (graph.layers ?? []).some(layer => layer.kind === 'live'))) return null;
+    return {anim: d, graph: session.graph ?? 0};
+  };
+  const graphParameters = () => session.graphParameters?.(session.graph ?? 0) ?? {};
   const pageHidden = () => globalThis.document?.visibilityState === 'hidden';
   const running = () => active && !paused && visible && !pageHidden();
   function message(value = '') { $('[data-preview-message]').textContent = value; }
@@ -199,9 +222,10 @@ export function createAnimationPreview({session, graph, canvas, timeline, refere
     const inputs = {...player.inputs};
     player = createPlayer({seed});
     Object.assign(player.inputs, inputs);
-    player.setGraph(machineSource());
+    player.parameters = graphParameters();
+    player.setGraph(machineSource(), treeOf());
     request(initialRequest(shownGraph()), false);
-    shown = {frame: undefined, place: '', vector: '', highlight: '', where: '', heading: ''};
+    shown = {frame: undefined, place: '', vector: '', highlight: '', where: '', heading: '', children: ''};
     message('');
     graph.setPreview({onRequest: id => request(id), panel});
     stepNow();
@@ -255,7 +279,13 @@ export function createAnimationPreview({session, graph, canvas, timeline, refere
     if (!active || !d) return;
     const position = machinePosition(player.graph, player.state);
     if (isVector(player.graph)) showVector(position);
-    else {
+    else if (player.tree) {
+      const entries = player.entries(), key = JSON.stringify(entries);
+      if (key !== shown.place) {
+        shown.frame = null;shown.place = key;
+        canvas.setPreview({frame: null, entries});
+      }
+    } else {
       // A frame the document no longer holds cannot be drawn; it shows as
       // empty. The canvas shows the composite of the playing edge's step.
       const value = frame !== null && d.pixels.has(frame) ? frame : null, step = currentStep(player.graph, player.state);
@@ -325,6 +355,30 @@ export function createAnimationPreview({session, graph, canvas, timeline, refere
     const full = (paused ? 'Paused. ' : '') + where;
     if (force || full !== shown.where) { shown.where = full;$('[data-preview-where]').innerHTML = full; }
     if (force || heading !== shown.heading) { shown.heading = heading;$('[data-preview-heading]').innerHTML = heading; }
+    const children = player.tree ? childStatus(doc(), session.graph ?? 0, player.state).map(({depth, text: line}) => `<li style="--depth:${depth}">${text(line)}</li>`).join('') : '';
+    if (force || children !== shown.children) { shown.children = children;$('[data-preview-children]').innerHTML = children; }
+  }
+  // The parameters of the graph on show, each with a slider (6.9): rebuilt
+  // when they come, go or change their range, otherwise only refilled.
+  function renderParameters() {
+    const host = $('[data-preview-parameters]'), d = doc(), graph = d && !isVectorDocument(d) ? shownGraph() : null, list = graph?.parameters ?? [];
+    host.hidden = !list.length;
+    const key = JSON.stringify(list.map(({name, default: value, min, max}) => [name, value, min, max]));
+    if (host.dataset.built !== key) {
+      host.dataset.built = key;
+      host.innerHTML = list.map(parameter => {
+        const {min, max} = sliderRange(parameter.default, parameter.min, parameter.max);
+        return `<label class="anim-preview-range" title="The value the program passes as ${text(parameter.name)}">${text(parameter.name)}
+          <input type="range" data-preview-parameter="${text(parameter.name)}" min="${min}" max="${max}" step="${sliderStep(min, max)}"><output data-preview-parameter-value="${text(parameter.name)}"></output></label>`;
+      }).join('');
+    }
+    const values = graphParameters(), focused = document.activeElement;
+    for (const parameter of list) {
+      const slider = host.querySelector(`[data-preview-parameter="${parameter.name}"]`), value = values[parameter.name] ?? parameter.default;
+      if (slider && slider !== focused && Number(slider.value) !== value) slider.value = String(value);
+      const output = host.querySelector(`[data-preview-parameter-value="${parameter.name}"]`);
+      if (output) output.textContent = literal(value);
+    }
   }
   function place(key, raw) {
     const value = Number(raw);
@@ -355,6 +409,7 @@ export function createAnimationPreview({session, graph, canvas, timeline, refere
     $('[data-preview-loop]').checked = inputs.loop;
     $('[data-preview-randomize]').checked = inputs.randomize;
     $('[data-preview-copy]').disabled = !callText();
+    renderParameters();
   }
 
   // The matching Grain call ------------------------------------------------------------------
@@ -371,7 +426,8 @@ export function createAnimationPreview({session, graph, canvas, timeline, refere
     const inputs = player.inputs, args = [JSON.stringify(path), `state: ${state.name ? JSON.stringify(state.name) : state.id}`];
     // The parameters of a vector animation are named arguments of the call;
     // one at its default is left out, as the runtime then uses the default.
-    const values = session.parameterValues ?? {};
+    // A pixel animation's are its main graph's (5.4).
+    const values = isVectorDocument(d) ? session.parameterValues ?? {} : session.graphParameters?.(0) ?? {};
     for (const parameter of d.parameters ?? []) if (values[parameter.name] !== undefined && values[parameter.name] !== parameter.default) args.push(`${parameter.name}: ${literal(values[parameter.name])}`);
     if (inputs.urgency !== CALL_DEFAULTS.urgency) args.push(`urgency: ${literal(inputs.urgency)}`);
     if (inputs.rate !== CALL_DEFAULTS.rate) args.push(`rate: ${literal(inputs.rate)}`);
@@ -401,7 +457,8 @@ export function createAnimationPreview({session, graph, canvas, timeline, refere
     else if (button.matches('[data-preview-copy]')) copyCall();
   });
   panel.addEventListener('input', event => {
-    if (event.target.matches('[data-preview-urgency]')) setInputs({urgency: Number(event.target.value)});
+    if (event.target.matches('[data-preview-parameter]')) session.setParameterValue?.(event.target.dataset.previewParameter, Number(event.target.value));
+    else if (event.target.matches('[data-preview-urgency]')) setInputs({urgency: Number(event.target.value)});
     else if (event.target.matches('[data-preview-place]')) place(event.target.dataset.previewPlace, event.target.value);
   });
   panel.addEventListener('change', event => {
@@ -441,11 +498,19 @@ export function createAnimationPreview({session, graph, canvas, timeline, refere
     if (!active) return;
     if (['open', 'close', 'reload'].includes(event.reason) || !doc()) { stop();return; }
     // A slider only changes what is drawn; the machine stays where it is.
-    if (event.reason === 'parameters') { if (isVector(player.graph)) show(null);renderControls();return; }
+    if (event.reason === 'parameters') {
+      player.parameters = graphParameters();
+      // A tree takes the values at once, as a rendered frame would: an
+      // assignment to a child's state asks for that state now.
+      if (player.tree) stepNow();
+      else if (isVector(player.graph)) show(null);
+      renderControls();return;
+    }
     // Showing another graph plays that one from the start.
     if (event.reason === 'graph') { stop();start();return; }
     if (!['edit', 'undo', 'redo', 'rename'].includes(event.reason)) return;
-    player.setGraph(machineSource());
+    player.parameters = graphParameters();
+    player.setGraph(machineSource(), treeOf());
     shown.frame = undefined;shown.place = '';shown.vector = '';
     stepNow();
     renderControls();

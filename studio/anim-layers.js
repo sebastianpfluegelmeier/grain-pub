@@ -660,11 +660,14 @@ const tooSmall = scale => scale > -MIN_DRAWN_SCALE && scale < MIN_DRAWN_SCALE;
 
 // S7 for the main graph: the entries the root machine of `state` shows, or
 // none while it plays no edge. P holds the main graph's parameter values.
-export function drawEntries(anim, state, P) {
-  const [edge, step] = playing(anim, state);
+// With `g`, a subgraph's id, the same for a machine that plays that graph
+// at the root, as the editor's Play graph does inside a subgraph (6.9).
+export function drawEntries(anim, state, P, g = 0) {
+  const source = graphOf(anim, g);
+  const [edge, step] = playing(source, state);
   if (!edge) return [];
   const out = [];
-  visit(anim, anim, edge, step, completeParameters(anim, P), IDENTITY, 1, null, state, out);
+  visit(anim, source, edge, step, completeParameters(source, P), IDENTITY, 1, null, state, out);
   return out;
 }
 

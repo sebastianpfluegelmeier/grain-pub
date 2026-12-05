@@ -14,7 +14,7 @@
 import {decodeAnimation, encodeAnimation, editRefusal, formatNotice, isV1Representable, MAX_SIDE} from './anim-format.js';
 import {newAnimation, createHistory, recordEdit, undo, redo, groupByFolder, uniqueName,
   checkAnimationName, nodeById, edgeById, celsOf, resizeAnimation, isVectorDocument, ANCHORS, FORMATS, VECTOR, MAX_FPS, EXTENSION,
-  allGraphs, graphById, graphIdOf, graphOfEdge, layerById, defaultLayerId, paintRefusal, beginNewCel, cancelNewCel, newCelEdit,
+  allGraphs, graphById, graphIdOf, graphOfEdge, layerById, layerLabel, defaultLayerId, paintRefusal, beginNewCel, cancelNewCel, newCelEdit,
   inPlaceEdit} from './anim-model.js';
 import {createCompositeCache, flatten, stepComposite, LIGHT_TABLE} from './anim-composite.js';
 import {createAnimationGraph} from './anim-graph.js';
@@ -23,7 +23,10 @@ import {createAnimationTimeline} from './anim-timeline.js';
 import {sheetSizes, MIN_FULL_HEIGHT} from './anim-dopesheet.js';
 import {changeDrawingRate, RATE_FACTORS} from './anim-cels.js';
 import {insertAnimation, clipFault, clipTarget, graphUses, renameSubgraph, duplicateSubgraph, deleteSubgraph, newSubgraph, newSubgraphName} from './anim-subgraphs.js';
-import {worldMatrix} from './anim-motion.js';
+import {worldMatrix, PROPERTY_NAMES} from './anim-motion.js';
+import {liveTarget, addGraphParameter, setGraphParameter, renameGraphParameter, deleteGraphParameter, checkGraphParameterName, parameterUses,
+  assignableProperties, addLayerAssignment, setLayerAssignmentFactor, removeLayerAssignment, compositionDocument, COMPOSITION_HINT} from './anim-live.js';
+import {createParameterPanel} from './anim-vector-parameters.js';
 // Format 2, which the editor only validates (through anim-format.js) until
 // it opens such files in M6.
 import './anim-layers.js';
@@ -76,6 +79,12 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     <section class="anim-canvas-area" aria-label="Drawing">
       <header class="anim-document" data-document></header>
       <div class="anim-popover anim-graph-menu" data-graph-menu-panel role="dialog" aria-label="Subgraphs" hidden></div>
+      <div class="anim-popover anim-graph-menu anim-parameters-menu" data-parameters-panel role="dialog" aria-label="Parameters" hidden>
+        <button class="anim-icon-button anim-parameters-close" data-parameters-close aria-label="Close the parameters" title="Close">${icon('x')}</button>
+        <section class="anim-parameters-graph" data-pixel-parameters></section>
+        <p class="anim-popover-note" data-parameters-message role="status"></p>
+        <section class="anim-assignments" data-pixel-assignments></section>
+      </div>
       <div class="anim-format-notice" data-format-notice role="status" hidden>
         <div class="anim-format-notice-line"><p data-notice-summary>Saved in format 2 — older builds can't open it.</p><button data-notice-details aria-expanded="false" title="The whole notice: why it is format 2 and how to undo it">details</button><button data-notice-flat>Duplicate as flattened</button><button class="anim-icon-button" data-notice-dismiss aria-label="Dismiss" title="Dismiss">${icon('x')}</button></div>
         <p class="anim-format-notice-details" data-notice-text hidden></p></div>
@@ -96,6 +105,8 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
         <label>Name<input name="name" required maxlength="64" autocomplete="off"></label>
         <label data-folder-field>Folder<select name="folder"></select></label>
         <label>Format<select name="format">${[...FORMATS, VECTOR].map(format => `<option value="${format}">${FORMAT_LABELS[format]}</option>`).join('')}</select></label>
+        <label data-template-field title="A composition starts with one state, main, and a background layer; its parts come as live subgraphs">Start with<select name="template">
+          <option value="empty">An empty animation</option><option value="composition">A composition</option></select></label>
         <div class="field-grid">
           <label>Width · px<input name="width" type="number" min="1" max="${MAX_SIDE}" step="1" value="64" required></label>
           <label>Height · px<input name="height" type="number" min="1" max="${MAX_SIDE}" step="1" value="64" required></label>
@@ -468,8 +479,10 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     // Enters clip layer `layer` (default the active one) of the graph on
     // show (6.6): its subgraph opens on the edge the clip plays here, at the
     // step it shows now, and the breadcrumb grows. False when it is no clip.
+    // A live layer opens the loop of the state it asks for here (6.6).
     enterClip(layer = session.layer) {
-      const f = session.frame, target = open && clipTarget(open.doc, session.graph, layer, f?.edge ?? null, f?.index ?? 0);
+      const f = session.frame, at = [session.graph, layer, f?.edge ?? null, f?.index ?? 0];
+      const target = open && (clipTarget(open.doc, ...at) ?? liveTarget(open.doc, ...at, session.graphParameters()));
       if (!target) return false;
       session.setGraph(target.graph, {edge: target.edge ?? undefined, step: target.step, via: layer});
       return true;
@@ -980,13 +993,18 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     if (version !== openVersion) return;
     setOpen({folder: item.folder, path: item.path, name: item.name, revision, doc, history: newHistory()});
   }
-  async function create({name, folder, format, width, height, fps}) {
+  async function create({name, folder, format, width, height, fps, template = 'empty'}) {
     checkAnimationName(name);
-    const doc = newAnimation({format, width, height, fps});
+    const composition = template === 'composition' && format !== VECTOR;
+    const doc = composition ? compositionDocument({format, width, height, fps}) : newAnimation({format, width, height, fps});
     if (!await leaveOpen()) return false;
     const path = name + EXTENSION;
     const result = await api('animation?' + query({folder, path, revision: 'new'}), encodeAnimation(doc), true);
     setOpen({folder, path, name, revision: result.revision, doc, history: newHistory()});
+    if (composition) {
+      session.select({kind: 'edge', id: doc.edges[0].id});
+      canvas.message(COMPOSITION_HINT);
+    }
     await refresh();
     return true;
   }
@@ -1120,9 +1138,11 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     host.innerHTML = `${collapsible ? toggle('list', 'Animations') : ''}<div class="anim-document-title"><h2>${text(open.name)}</h2><span class="anim-document-size">${doc.width} × ${doc.height} ${doc.format}</span>
       <button data-resize-canvas title="${resizeTitle}" ${conflict ? 'disabled' : ''}>Resize canvas…</button>${rate}</div>
       ${breadcrumb()}
+      ${parametersButton()}
       ${collapsible ? toggle('graph', 'Graph') : ''}
       ${conflict ? `<div class="anim-conflict" role="alert"><p>${text(conflict)}</p><button data-reload>Reload</button><button data-overwrite>Overwrite</button></div>` : ''}`;
     if (graphMenu.open) renderGraphMenu();
+    if (parametersMenu.open) placeParametersMenu();
   }
   // The breadcrumb of the graph on show (6.6), "Main › walk": each part but
   // the last goes back to its graph, and the last, the graph on show, opens
@@ -1231,6 +1251,90 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     if (graphMenu.open && !graphPanel.contains(event.target) && !event.target.closest?.('[data-graph-menu]') && !event.target.closest?.('.studio-dropdown')) setGraphMenu(false);
   };
   document.addEventListener('pointerdown', outsideGraphMenu, true);
+
+  // Parameters (6.8): the header's Parameters button opens a panel with the
+  // parameters of the graph on show, each with a preview slider, and the
+  // assignments of the active layer. It stays open while the stage, the dope
+  // sheet and Play graph are used, so a slider shows what it does there.
+  const parametersMenu = {open: false};
+  const parametersPanel = $('[data-parameters-panel]');
+  const shownPixelGraph = () => open && !isVectorDocument(open.doc) ? graphById(open.doc, session.graph) : null;
+  function parametersButton() {
+    const graph = shownPixelGraph();
+    if (!graph) return '';
+    const count = (graph.parameters ?? []).length;
+    // An icon with the count, so the header keeps to one line on an iPad on its side.
+    return `<button class="anim-icon-button anim-parameters-open" data-parameters-open aria-haspopup="dialog" aria-expanded="${parametersMenu.open}" aria-label="Parameters"
+      title="Parameters of ${graph === open.doc ? 'the animation' : text(graph.name)}: numbers the program passes, and what the active layer does with them">${icon('sliders-horizontal')}${count ? `<span class="anim-parameters-count">${count}</span>` : ''}</button>`;
+  }
+  function placeParametersMenu() {
+    const button = $('[data-parameters-open]');
+    if (!parametersMenu.open || !button) { parametersPanel.hidden = true;parametersMenu.open = false;return; }
+    parametersPanel.hidden = false;
+    const box = button.getBoundingClientRect(), top = Math.round(box.bottom + 4), width = globalThis.innerWidth ?? 1024;
+    parametersPanel.style.top = top + 'px';
+    parametersPanel.style.maxHeight = Math.max(160, (globalThis.innerHeight ?? 800) - top - 8) + 'px';
+    parametersPanel.style.left = Math.max(8, Math.min(Math.round(box.left), width - parametersPanel.offsetWidth - 8)) + 'px';
+  }
+  function setParametersMenu(next) {
+    parametersMenu.open = Boolean(next) && Boolean(shownPixelGraph());
+    $('[data-parameters-open]')?.setAttribute('aria-expanded', String(parametersMenu.open));
+    parametersPanel.querySelector('[data-parameters-message]').textContent = '';
+    if (parametersMenu.open) pixelParameters.update({reason: 'open-panel'});
+    placeParametersMenu();
+  }
+  // A layer property as the assignment list names it: "X", "State", or
+  // "gaze of head" for a parameter of its subgraph.
+  function propertyLabel(property) {
+    if (!property.startsWith('param.')) return PROPERTY_NAMES[property] ?? property;
+    const layer = layerById(shownPixelGraph() ?? {layers: []}, session.layer), child = layer && graphById(open.doc, layer.graph);
+    return `${property.slice(6)} of ${child?.name ?? 'its subgraph'}`;
+  }
+  const runEdit = make => { const edit = make(open.doc);return session.edit(edit.change, edit); };
+  const activeLayer = () => { const graph = shownPixelGraph();return graph ? layerById(graph, session.layer) : null; };
+  const pixelAdapter = {
+    graph: () => { const graph = shownPixelGraph();return graph && {parameters: graph.parameters ?? []}; },
+    value: name => session.graphParameters()[name],
+    setValue: (name, value) => session.setParameterValue(name, value),
+    add: () => runEdit(d => addGraphParameter(d, session.graph))?.parameter,
+    set: (name, changes) => runEdit(d => setGraphParameter(d, session.graph, name, changes)),
+    rename: (name, next) => runEdit(d => renameGraphParameter(d, session.graph, name, next)),
+    remove: name => runEdit(d => deleteGraphParameter(d, session.graph, name)),
+    check: (name, except) => checkGraphParameterName(shownPixelGraph(), name, except),
+    removeQuestion(name) {
+      const uses = parameterUses(open.doc, session.graph, name);
+      return uses.length ? `Delete ${name}? ${uses.join(', ')} ${uses.length === 1 ? 'uses' : 'use'} it, and ${uses.length === 1 ? 'that goes' : 'those go'} with it.` : null;
+    },
+    target: activeLayer,
+    properties: () => assignableProperties(open.doc, activeLayer()),
+    assign: (property, parameter, factor) => runEdit(d => addLayerAssignment(d, session.graph, session.layer, property, parameter, factor)),
+    setFactor: (property, parameter, factor) => runEdit(d => setLayerAssignmentFactor(d, session.graph, session.layer, property, parameter, factor)),
+    unassign: (property, parameter) => runEdit(d => removeLayerAssignment(d, session.graph, session.layer, property, parameter)),
+    emptyNote: 'A parameter is a number the program passes when it plays the animation (the main graph\'s), or that a clip or live layer passes to its subgraph. Assign it to a property of a layer, then move its slider here to see what it does on the stage, in the dope sheet and in Play graph.',
+    assignNote: 'Add a parameter above to assign it to a property of this layer.',
+  };
+  const parameterPanel = createParameterPanel({parameters: parametersPanel.querySelector('[data-pixel-parameters]'), assignments: parametersPanel.querySelector('[data-pixel-assignments]'),
+    session, adapter: pixelAdapter, propertyName: propertyLabel, assignHeading: 'Active layer',
+    onMessage: line => { parametersPanel.querySelector('[data-parameters-message]').textContent = line; }});
+  // The panel follows the view's events like a component, while it is open.
+  const pixelParameters = {
+    update(event) {
+      if (['open', 'close', 'reload'].includes(event.reason)) parametersPanel.querySelector('[data-parameters-message]').textContent = '';
+      if (!parametersMenu.open) { if (['open', 'close'].includes(event.reason)) parameterPanel.update(event);return; }
+      if (!shownPixelGraph()) { setParametersMenu(false);return; }
+      const layer = activeLayer(), heading = parametersPanel.querySelector('[data-assignment-heading]');
+      if (heading) heading.textContent = layer ? `Layer ${layerLabel(shownPixelGraph(), layer)}: assigned parameters` : 'Active layer';
+      parameterPanel.update(event.reason === 'open-panel' ? {reason: 'edit'} : event);
+      placeParametersMenu();
+    },
+  };
+  parts.push(pixelParameters);
+  parametersPanel.addEventListener('click', event => {
+    if (event.target.closest('[data-parameters-close]')) { setParametersMenu(false);$('[data-parameters-open]')?.focus({preventScroll: true}); }
+  });
+  parametersPanel.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !event.target.matches?.('[data-parameter-name]')) { event.preventDefault();event.stopPropagation();setParametersMenu(false); }
+  });
   function applyPanels() {
     parent.classList.toggle('anim-list-hidden', collapsible && Boolean(open) && hidden.list);
     parent.classList.toggle('anim-graph-hidden', collapsible && Boolean(open) && hidden.graph);
@@ -1289,6 +1393,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     else if (event.target.closest('[data-rate-change]')) openRateDialog();
     else if (event.target.closest('[data-graph-crumb]')) session.setGraph(Number(event.target.closest('[data-graph-crumb]').dataset.graphCrumb));
     else if (event.target.closest('[data-graph-menu]')) setGraphMenu(!graphMenu.open);
+    else if (event.target.closest('[data-parameters-open]')) setParametersMenu(!parametersMenu.open);
     else if (event.target.closest('[data-reload]')) await reload();
     else if (event.target.closest('[data-overwrite]')) await overwrite();
   });
@@ -1312,6 +1417,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
   function applyFormatChoice() {
     const vectorKind = form.elements.format.value === VECTOR;
     $('[data-fps-field]').hidden = vectorKind;
+    $('[data-template-field]').hidden = vectorKind;
     form.elements.fps.disabled = vectorKind;
     $('[data-vector-note]').hidden = !vectorKind;
   }
@@ -1325,7 +1431,7 @@ export function createAnimationView({parent, api, onError = () => {}, onSaved = 
     error.textContent = '';
     try {
       const created = await create({name: values.name.value.trim(), folder: values.folder.value, format: values.format.value,
-        width: Number(values.width.value), height: Number(values.height.value), fps: Number(values.fps.value)});
+        width: Number(values.width.value), height: Number(values.height.value), fps: Number(values.fps.value), template: values.template.value});
       if (created) dialog.close?.();
     } catch (failure) {
       error.textContent = failure.message || String(failure);

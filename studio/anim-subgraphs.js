@@ -52,17 +52,53 @@ export function clipUses(doc, id) {
   return uses;
 }
 
+// Where a layer is, as the use lists write it: "main: layer walk".
+const placeOf = (doc, graph, layer) => `${graph === doc ? 'main' : graph.name}: layer ${layerLabel(graph, layer)}`;
+
+// The ids of the graphs a clip of graph `id` shows: `id` and those its clip
+// layers show, through clip layers only (R4).
+export function clipReach(doc, id) {
+  const seen = new Set(), todo = [id];
+  while (todo.length) {
+    const next = todo.pop();
+    if (seen.has(next)) continue;
+    seen.add(next);
+    for (const layer of graphById(doc, next)?.layers ?? []) if (layer.kind === 'clip') todo.push(layer.graph);
+  }
+  return seen;
+}
+
+// The clip layers that show graph `id`, directly or through other clips, as
+// "main: layer walk" (R4): a live layer added to `id` would be inside them.
+export function clipShows(doc, id) {
+  const uses = [];
+  for (const graph of allGraphs(doc)) {
+    for (const layer of graph.layers ?? []) if (layer.kind === 'clip' && clipReach(doc, layer.graph).has(id)) uses.push(placeOf(doc, graph, layer));
+  }
+  return uses;
+}
+
+// R4's refusal (6.6) for a live layer in graph `id`, which `uses` show as a clip.
+export function liveInClipMessage(doc, id, uses) {
+  const name = id === 0 ? 'The main graph' : graphById(doc, id)?.name ?? 'This graph';
+  return `${name} is shown as a clip in ${uses.join(', ')}. A clip shows the same pixels for a step every time, so it cannot contain live subgraphs.`;
+}
+
 // What makes a clip of the document unplayable, in the user's words, or
-// null: its subgraph or the edge it plays is gone, or a cel is past that
-// edge's end. The session checks every edit with it, so deleting a state or
-// an edge a clip plays is refused.
+// null: its subgraph or the edge it plays is gone, a cel is past that
+// edge's end, or it would show a live layer (R4). The session checks every
+// edit with it, so deleting a state or an edge a clip plays is refused, and
+// so is a live layer where a clip shows it.
 export function clipFault(doc) {
   if (isVectorDocument(doc)) return null;
   for (const graph of allGraphs(doc)) {
     for (const layer of graph.layers ?? []) {
       if (layer.kind !== 'clip') continue;
-      const child = graphById(doc, layer.graph), where = `${graph === doc ? 'main' : graph.name}: layer ${layerLabel(graph, layer)}`;
+      const child = graphById(doc, layer.graph), where = placeOf(doc, graph, layer);
       if (!child) return `The subgraph of ${where} is gone`;
+      for (const id of clipReach(doc, layer.graph)) {
+        if ((graphById(doc, id)?.layers ?? []).some(other => other.kind === 'live')) return liveInClipMessage(doc, id, [where]);
+      }
       for (const edge of graph.edges) {
         const entry = contentOf(edge, layer.id);
         if (!entry) continue;
@@ -113,8 +149,8 @@ const clipContent = (layer, edge, played) => ({layer, hidden: false, tracks: {},
 // subgraphs follow, with new graph and edge ids; its drawings are copied in
 // with new ids. A clip layer named like it goes into graph `graph` at `at`
 // (default: on top) and plays the new subgraph's first loop on every edge of
-// that graph. Refused for another format or size, for live layers and
-// parameters (which a clip cannot show yet), and past the limits of 3.10.
+// that graph; its main parameters become the subgraph's (6.6). Refused for
+// another format or size, for live layers (R4), and past the limits of 3.10.
 // Returns {layer, index, graph}: the clip layer and the new subgraph's id.
 export function insertAnimation(doc, other, {graph: graphId = 0, at, name = 'clip', origin = null} = {}) {
   return documentEdit(doc, 'Insert animation', d => {
@@ -125,10 +161,7 @@ export function insertAnimation(doc, other, {graph: graphId = 0, at, name = 'cli
       fail(`${name} is ${other.width} × ${other.height} and this animation is ${d.width} × ${d.height}; resize one of them (Resize canvas…) to combine them`);
     }
     const sources = [other, ...(other.graphs ?? [])];
-    const features = [];
-    if (sources.some(source => source.layers.some(layer => layer.kind === 'live'))) features.push('live layers');
-    if (sources.some(source => (source.parameters ?? []).length)) features.push('parameters');
-    if (features.length) fail(`${name} uses ${features.join(' and ')}, which a clip cannot show yet`);
+    if (sources.some(source => source.layers.some(layer => layer.kind === 'live'))) fail(`${name} uses live layers, which a clip cannot show`);
     if (!other.edges.length) fail(`${name} has no edges yet, so there is nothing to play`);
     const index = at ?? graph.layers.length;
     if (!Number.isInteger(index) || index < 0 || index > graph.layers.length) fail(`A layer goes in at 0 to ${graph.layers.length}`);
@@ -154,7 +187,7 @@ export function insertAnimation(doc, other, {graph: graphId = 0, at, name = 'cli
     const copies = sources.map(source => {
       const layers = new Map(source.layers.map(layer => [layer.id, layer]));
       return {
-        id: graphIds.get(source === other ? 0 : source.id), name: names.get(source), parameters: [],
+        id: graphIds.get(source === other ? 0 : source.id), name: names.get(source), parameters: structuredClone(source.parameters ?? []),
         layers: source.layers.map(layer => {
           const copy = structuredClone(layer);
           if (layer.kind === 'clip') copy.graph = graphIds.get(layer.graph);

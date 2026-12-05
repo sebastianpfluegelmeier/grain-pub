@@ -24,11 +24,12 @@ import {HANDLES, MIN_SCALE, MAX_SCALE, hitRadius, startTransform, transformMatri
   flipTransform, turnTransform, mapPoint, unmapPoint} from './anim-handles.js';
 import {createColourPicker} from './anim-colour.js';
 import {poolOrder} from './anim-format.js';
-import {edgeById, celsOf, blankFrame, tweenSpan, tweenEdge, graphOfEdge, graphIdOf, layerById, layerLabel, contentOf} from './anim-model.js';
+import {edgeById, celsOf, blankFrame, tweenSpan, tweenEdge, graphOfEdge, graphIdOf, graphById, layerById, layerLabel, contentOf} from './anim-model.js';
 import {drawingUses, makeUnique} from './anim-cels.js';
 import {compositeOf} from './anim-composite.js';
 import {worldMatrix, transformLayer, movePivot as moveLayerPivot, opaqueCentre, liftToLayer, keyedValue, toggleKeys, TRANSFORM_PROPERTIES} from './anim-motion.js';
-import {layerValue} from './anim-layers.js';
+import {layerValue, simulateEdge} from './anim-layers.js';
+import {LIVE_STATUS} from './anim-live.js';
 import {icon} from './icons.js';
 
 export const ZOOM_MIN = 0.1;
@@ -450,7 +451,13 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     // all the layer shows on this edge (a clip: its whole loop), else the
     // canvas, so it is never larger than the canvas.
     let box;
-    if (layer.kind === 'clip') {
+    if (layer.kind === 'live') {
+      // What simulateEdge's child shows at this step, as the dope sheet's row does.
+      const child = simulateEdge(d, graphId, edge.id, parameters)[f.index]?.get(layer.id), position = child?.state.position;
+      const sub = graphById(d, layer.graph), played = position?.kind === 'edge' ? sub?.edges[position.edge] : null;
+      const shown = (id, step) => bounds(session.composite({graph: layer.graph, edge: id, step})?.data ?? null);
+      box = played ? shown(played.id, position.reversed ? played.steps - 1 - position.step : position.step) ?? union(Array.from({length: played.steps}, (_, step) => shown(played.id, step))) : null;
+    } else if (layer.kind === 'clip') {
       const entry = contentOf(edge, layer.id), cel = entry?.cels[f.index], child = entry && edgeById(d, entry.edge);
       const shown = step => bounds(session.composite({graph: layer.graph, edge: entry.edge, step})?.data ?? null);
       box = (Number.isInteger(cel) ? shown(cel) : null) ?? (child ? union(Array.from({length: child.steps}, (_, step) => shown(step))) : null);
@@ -489,7 +496,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     if (notice.querySelector('[data-notice-text]').textContent !== text) notice.querySelector('[data-notice-text]').textContent = text;
     notice.hidden = !text;
     notice.querySelector('[data-make-unique]').hidden = !shared;
-    notice.querySelector('[data-enter-clip]').hidden = !(ready() && !movingLayer() && activeKind() === 'clip');
+    notice.querySelector('[data-enter-clip]').hidden = !(ready() && !movingLayer() && ['clip', 'live'].includes(activeKind()));
   }
   // Make unique from the notice: the run at the step gets its own copy.
   function uniqueHere() {
@@ -502,11 +509,23 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       message('');
     } catch (error) { message(error.message || String(error)); }
   }
+  // Play graph's picture (6.9) from the entries of the machine tree: one
+  // plain item is its drawing, and the last composite is kept while the
+  // entries stay the same.
+  let previewMemo = {key: null, surface: null};
+  function previewSurface(d, entries) {
+    if (!entries.length) return blankSurface(d);
+    if (entries.length === 1 && plainItem(entries[0])) return surfaceOf(entries[0][1]) ?? blankSurface(d);
+    const key = `${docVersion}|${JSON.stringify(entries)}`;
+    if (previewMemo.key !== key) previewMemo = {key, surface: compositeOf(d, entries)};
+    return previewMemo.surface;
+  }
   // The stage's picture: the composite with the active layer as it is being
   // painted. A pending transform is drawn into a copy of the document's
   // pixels; one plain item is drawn as it is.
   function stagePixels() {
     const d = doc(), f = floatPending() ? currentFloat() : null;
+    if (preview?.entries) return previewSurface(d, preview.entries);
     if (previewEmpty()) return blankSurface(d);
     if (previewPlace()) {
       const {graph, edge, step} = preview, request = {graph, edge, step}, entries = session.compositeEntries(request);
@@ -1035,6 +1054,10 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
   function renderChrome() {
     const d = doc(), canEdit = editable(), shown = Boolean(preview) || Boolean(session.frame);
     if (statusLine.textContent && contextKey() !== messageContext) statusLine.textContent = '';
+    // A live layer's picture is simulateEdge's (S12); Play graph runs it.
+    // Play graph shows how it really plays.
+    if (!statusLine.textContent && !preview && activeKind() === 'live') message(LIVE_STATUS);
+    else if (preview && statusLine.textContent === LIVE_STATUS) statusLine.textContent = '';
     // The preview hides the tools and the colour panel; the stage takes their room.
     parent.classList.toggle('previewing', Boolean(preview));
     display.classList.toggle('drawing', ['stroke', 'drag', 'move', 'shift'].includes(gesture?.type));
@@ -1700,7 +1723,7 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
     try {
       let edit = layerEdit(g);
       // A double-tap on a clip, off its crosshair, enters it (6.6).
-      if (!edit && !g.onCross && s.kind === 'clip') {
+      if (!edit && !g.onCross && (s.kind === 'clip' || s.kind === 'live')) {
         if (time - clipTap > PIVOT_DOUBLE_TAP_MS) { clipTap = time;return; }
         clipTap = -Infinity;
         session.enterClip?.(s.layer);
@@ -2768,11 +2791,14 @@ export function createAnimationCanvas({parent, session, onInteract = () => {}, o
       cancelGesture();
       settleFloat();
       preview = frame === null || frame === undefined ? null : typeof frame === 'object'
-        ? {frame: frame.frame ?? null, ...(Number.isInteger(frame.step) ? {graph: frame.graph ?? 0, edge: frame.edge, step: frame.step} : {})} : {frame};
+        ? {frame: frame.frame ?? null, ...(Number.isInteger(frame.step) ? {graph: frame.graph ?? 0, edge: frame.edge, step: frame.step} : {}),
+          ...(Array.isArray(frame.entries) ? {entries: frame.entries} : {})} : {frame};
       renderedOptions = '';
       draw();
     },
     get previewing() { return Boolean(preview); },
+    // A line in the stage's status, cleared when the graph, edge or layer changes.
+    message,
     // True while a gesture is changing pixels that are not recorded yet.
     get drawing() { return Boolean(gesture) && !['pan', 'marquee', 'pick', 'lasso', 'corner', 'handle', 'layer'].includes(gesture.type); },
     // The frame id on show, or null for nothing or the empty output.

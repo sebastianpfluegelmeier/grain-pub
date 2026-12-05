@@ -19,6 +19,7 @@
 
 import {edgeById, graphOfEdge, graphIdOf, graphById, layerById, layerLabel, defaultLayerId, contentOf} from './anim-model.js';
 import {clipEdgeLabel, clipTimingLabel} from './anim-subgraphs.js';
+import {liveRows, LIVE_STATUS} from './anim-live.js';
 import {MAX_EDGE_FRAMES} from './anim-format.js';
 import {celRuns, drawingUses, runAt, holdBy, moveSteps, moveCels, deleteSteps, moveLayer, CLIP_MODES} from './anim-cels.js';
 import {surface, toRGBA, shrinkRGBA, checksum} from './anim-paint.js';
@@ -321,7 +322,9 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     for (const [name, value] of [['cell', cellSize()], ['row', s.row], ['ruler', s.ruler], ['header', s.header], ['handle', handleWidth()], ['key', s.key]]) sheet.style.setProperty('--' + name, value + 'px');
     sheet.style.setProperty('--steps', String(e.steps));
     const pins = pinned(), mode = compact(), views = shown.map(layer => { const view = session.layerView(layer.id, graphId());return `${layer.id}${view.shown ? '' : 'h'}${view.locked ? 'l' : ''}`; });
-    const key = [version, e.id, e.steps, mode, views.join(','), mode ? activeId() : '', [...pins].join(',')].join('|');
+    // Live rows follow the parameter sliders (6.8).
+    const live = shown.some(layer => layer.kind === 'live') ? JSON.stringify(Object.entries(session.graphParameters?.(graphId()) ?? {})) : '';
+    const key = [version, e.id, e.steps, mode, views.join(','), mode ? activeId() : '', [...pins].join(','), live].join('|');
     if (key !== built) { build(e, shown, pins, mode);built = key; }
     mark();
     follow();
@@ -349,8 +352,10 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
       <div class="anim-sheet-handle" data-exposure-handle hidden title="Drag to show this drawing for more or fewer steps"></div>`;
     if (drawn?.skeleton !== skeleton) { grid.innerHTML = skeleton;drawn = {skeleton, lanes: []}; }
     const lanes = grid.querySelectorAll('[data-sheet-lane]');
+    const live = shown.some(layer => layer.kind === 'live') ? liveRows(d, graphId(), e.id, session.graphParameters?.(graphId()) ?? {}) : null;
     shown.forEach((layer, index) => {
-      const html = (layer.kind === 'drawing' ? blocks(d, e, layer, pins) : layer.kind === 'clip' ? clipBars(d, e, layer) : '') + keys(e, layer);
+      const html = (layer.kind === 'drawing' ? blocks(d, e, layer, pins) : layer.kind === 'clip' ? clipBars(d, e, layer)
+        : layer.kind === 'live' ? liveBars(live.get(layer.id) ?? []) : '') + keys(e, layer);
       if (drawn.lanes[index] !== html) { lanes[index].innerHTML = html;drawn.lanes[index] = html; }
     });
     fillThumbs(e);
@@ -413,6 +418,17 @@ export function createDopeSheet({parent, session, storage = null, editable = () 
     return bars.map(({start, end}) => {
       const ticks = entry.cels.slice(start + 1, end + 1).flatMap((cel, index) => cel === 0 ? [`<i class="anim-clip-tick" style="--t:${index + 1}"></i>`] : []).join('');
       return `<div class="anim-run anim-clip-run" style="--s:${start};--n:${end - start + 1}" data-clip-run title="Plays ${label}, ${start === end ? `step ${start + 1}` : `steps ${start + 1} to ${end + 1}`}. Enter it from the layer menu to draw in it">${icon('film-strip')}<span class="anim-run-number">${label}</span>${ticks}</div>`;
+    }).join('');
+  }
+  // A live layer's row (6.7): a bar over each stretch of steps over which
+  // its subgraph plays one edge, as simulateEdge shows it (as if the
+  // subgraph started with this edge), with a tick where that edge starts
+  // again. State keys show as diamonds; they hold until the next one.
+  function liveBars(runs) {
+    return runs.map(({start, end, label, ticks}) => {
+      const steps = start === end ? `step ${start + 1}` : `steps ${start + 1} to ${end + 1}`;
+      return `<div class="anim-run anim-clip-run anim-live-run" style="--s:${start};--n:${end - start + 1}" data-live-run title="${text(`${label}, ${steps}. ${LIVE_STATUS} Play graph shows how it really plays.`)}">${icon('play')}<span class="anim-run-number">${text(label)}</span>${
+        ticks.map(t => `<i class="anim-clip-tick" style="--t:${t}"></i>`).join('')}</div>`;
     }).join('');
   }
   // A diamond on each cel where the layer has a key on this edge, naming the

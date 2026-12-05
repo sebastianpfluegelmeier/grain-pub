@@ -14,7 +14,8 @@ import {newDrawingAt, useDrawing, makeUnique, linkToPrevious, holdBy, splitHold,
   reverseSteps, runAt, drawingUses, drawingNumbers, drawingChoices, addLayer, renameLayer, moveLayer, setLayerGuide, setLayerHidden, duplicateLayer, deleteLayer,
   REPEAT_MODES, CLIP_MODES} from './anim-cels.js';
 import {LIGHT_TABLE} from './anim-composite.js';
-import {setParent, bakeTransform, simplifyKeys, setKeyCurves, deleteKeys, CURVE_PRESETS, PROPERTY_NAMES} from './anim-motion.js';
+import {setParent, bakeTransform, simplifyKeys, setKeyCurves, deleteKeys, setKeyValue, CURVE_PRESETS, PROPERTY_NAMES} from './anim-motion.js';
+import {liveChoices, liveSettings, addLiveLayer, setLiveSettings, setLiveRestart, playAsLive, requestedState, defaultState, LIVE_RATE} from './anim-live.js';
 import {createDopeSheet, TOUCH_HOLD_MS} from './anim-dopesheet.js';
 import {makeSubgraph, setClipEdge, clipEdgeLabel, clipUses, clipTiming, setClipTiming, CLIP_MODE_NAMES, CLIP_RATE} from './anim-subgraphs.js';
 import {GHOST_MODES, TWEEN_MODES} from './anim-paint.js';
@@ -487,6 +488,7 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     if (kind === 'key') return keyContent(edge);
     if (kind === 'insert') return insertContent();
     if (kind === 'clip') return clipContent(edge);
+    if (kind === 'live') return liveContent(edge);
     if (kind === 'use') return useContent(edge, f);
     if (kind === 'repeat') return repeatContent(edge, selection);
     const can = editable(), d = doc(), layer = sheet.layer, drawing = layerById(graphOfEdge(d, edge.id), layer)?.kind === 'drawing';
@@ -587,6 +589,8 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
         ${item('layer-duplicate="copy"', 'Duplicate drawings', refusal(() => duplicateLayer(d, graphId, layer.id, {drawings: 'copy'})), 'A copy of this layer above it with copies of its drawings, to change on their own')}
         ${item('layer-delete', 'Delete', refusal(() => deleteLayer(d, graphId, layer.id)), layer.kind === 'clip' && clipUses(d, layer.graph).length === 1
     ? `Delete this layer and its subgraph ${graphById(d, layer.graph)?.name ?? ''}, which no other layer shows (undo brings them back)` : 'Delete this layer and what it shows on every edge (undo brings it back)')}
+        ${item('layer-add-live', 'Add live subgraph…', can ? (d.graphs ?? []).length ? null : 'There is no subgraph yet: make one with New subgraph in the list under the graph\'s name' : 'The animation cannot be changed now',
+    'A layer above this one that runs a subgraph\'s own states, which keep playing across this graph\'s edges')}
       </div>
       <div class="anim-layer-items" role="group" aria-label="Motion of ${text(label)}">
         <label class="anim-layer-rename" title="Parent: this layer follows the moves, turns and scales of the layer chosen">Parent to<select data-layer-parent ${can ? '' : 'disabled'}>
@@ -597,6 +601,7 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
       </div>
       <div class="anim-layer-items" role="group" aria-label="Combine animations">
         ${layer.kind === 'clip' ? clipControls(d, edge, layer, can) : ''}
+        ${layer.kind === 'live' ? liveControls(d, edge, layer, can) : ''}
         ${item('layer-insert', 'Insert animation…', can ? null : 'The animation cannot be changed now', 'Copy another animation into this one as a subgraph, played by a new clip layer above this one')}
         ${layer.kind === 'drawing' || layer.kind === 'clip' ? (() => {
           const rows = subgraphLayers(layer.id), many = rows.length > 1;
@@ -624,6 +629,69 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
       <button role="menuitem" data-layer-clip-timing title="How it plays here: loop, once or ping-pong, its speed and the step it starts at" ${can && current !== null ? '' : 'disabled'}>Clip settings…</button>
       <button role="menuitem" data-layer-enter title="Open ${text(child.name)} to draw in it; the breadcrumb above the drawing leads back">Enter ${text(child.name)}</button>`;
   }
+  // A live layer's controls (6.7): the state it asks for from this step on,
+  // written as a key that holds until the next one; Live settings…; Enter.
+  function liveControls(d, edge, layer, can) {
+    const child = graphById(d, layer.graph);
+    if (!child) return '';
+    const step = frame().index, asked = requestedState(d, graphIdOf(d, shownGraph()), layer.id, edge.id, step, session.graphParameters?.() ?? {});
+    const current = asked === null ? null : Math.round(asked), nodes = [...child.nodes].sort((a, b) => a.id - b.id);
+    return `<label class="anim-layer-rename" title="The state ${text(child.name)} is asked for from step ${step + 1} on: a key that holds until the next one">Asks for<select data-live-key ${can ? '' : 'disabled'}>
+        ${current === null ? '<option value="" selected>No state</option>' : ''}${nodes.map(node => `<option value="${node.id}" ${node.id === current ? 'selected' : ''}>${text(nodeLabel(node))}</option>`).join('')}
+      </select></label>
+      <button class="anim-choice" data-live-restart aria-pressed="${contentOf(edge, layer.id)?.restart === true}" title="Start ${text(child.name)} afresh each time this edge starts; otherwise it runs on from the edge before" ${can ? '' : 'disabled'}>Restart on this edge</button>
+      <button role="menuitem" data-layer-live-settings title="Its subgraph, the state it asks for at rest, its rate, urgency and loop">Live settings…</button>
+      <button role="menuitem" data-layer-enter title="Open ${text(child.name)} to draw in it; the breadcrumb above the drawing leads back">Enter ${text(child.name)}</button>`;
+  }
+  // Add live subgraph… and Live settings… (6.7): the subgraph, the state it
+  // asks for at rest, its rate, urgency and loop. Settings apply at once,
+  // each one undo step; Add puts the layer in above the one the menu was
+  // opened for.
+  let liveDraft = null;
+  function liveContent(edge) {
+    const d = doc(), graph = graphOfEdge(d, edge.id), graphId = graphIdOf(d, graph), can = editable() ? '' : 'disabled';
+    const adding = popover.mode === 'add', layer = layerById(graph, popover.layer);
+    const choices = liveChoices(d, graphId);
+    if (adding && !choices.length) return '<p class="anim-popover-note">There is no subgraph to run yet. Make one with New subgraph in the list under the graph\'s name, or with Insert animation….</p>';
+    let settings = adding ? liveDraft : layer && liveSettings(d, graphId, layer.id);
+    if (adding && (!settings || !choices.some(choice => choice.id === settings.graph && !choice.refused))) {
+      const first = choices.find(choice => !choice.refused) ?? choices[0];
+      settings = liveDraft = {graph: first.id, state: defaultState(graphById(d, first.id)), rate: 1, urgency: 1, loop: true};
+    }
+    if (!settings) return '<p class="anim-popover-note">This layer runs no subgraph.</p>';
+    const child = graphById(d, settings.graph), nodes = [...(child?.nodes ?? [])].sort((a, b) => a.id - b.id);
+    const listed = adding || choices.some(choice => choice.id === settings.graph) ? choices : [...choices, {id: settings.graph, name: child?.name ?? '?', refused: null}];
+    const reasons = listed.filter(choice => choice.refused).map(choice => `<p class="anim-popover-note" data-live-refusal>${text(choice.name)}: ${text(choice.refused)}</p>`);
+    const refusedAll = adding && listed.every(choice => choice.refused);
+    return `<p class="anim-popover-note">${adding ? 'A live layer runs the states of a subgraph, which keep playing across this graph\'s edges.' : `${text(layerLabel(graph, layer))} runs ${text(child?.name ?? '?')}:`}</p>
+      <label class="anim-layer-rename">Subgraph<select data-live-graph data-focus="live-graph" ${can}>${listed.map(choice => `<option value="${choice.id}" ${choice.id === settings.graph ? 'selected' : ''} ${choice.refused ? 'disabled' : ''}>${text(choice.name)}</option>`).join('')}</select></label>
+      <label class="anim-layer-rename" title="The state it asks for where no key says otherwise">Asks for<select data-live-state data-focus="live-state" ${can}>
+        <option value="" ${settings.state === null ? 'selected' : ''}>No state</option>${nodes.map(node => `<option value="${node.id}" ${node.id === settings.state ? 'selected' : ''}>${text(nodeLabel(node))}</option>`).join('')}</select></label>
+      <div class="anim-popover-row">
+        <label class="anim-clip-field" title="Its speed: 2 plays it twice as fast, 0 holds it">Rate<input type="number" data-live-rate data-focus="live-rate" min="${LIVE_RATE.min}" max="${LIVE_RATE.max}" step="${LIVE_RATE.step}" value="${settings.rate}" inputmode="decimal" ${can}></label>
+        <label class="anim-clip-field" title="Picks between parallel transitions: 1 takes the shortest, 0 the longest">Urgency<input type="number" data-live-urgency data-focus="live-urgency" min="0" max="1" step="0.05" value="${settings.urgency}" inputmode="decimal" ${can}></label>
+        <button class="anim-choice" data-live-loop aria-pressed="${settings.loop}" title="Play the loop of the state it rests at" ${can}>Loop</button>
+      </div>
+      ${reasons.join('')}
+      ${adding ? `<button class="anim-popover-action" data-live-add data-focus="live-add" title="Add the live layer above ${text(layer ? layerLabel(graph, layer) : 'the active layer')}" ${can} ${refusedAll ? 'disabled' : ''}>Add live layer</button>` : ''}`;
+  }
+  // A change in the live dialog: kept for Add, applied at once in Live settings….
+  function liveChange(change) {
+    if (!popover || popover.kind !== 'live') return;
+    if (popover.mode === 'add') {
+      if (change.graph !== undefined && change.graph !== liveDraft?.graph) change.state = defaultState(graphById(doc(), change.graph));
+      liveDraft = {...liveDraft, ...change};
+      return;
+    }
+    const layer = popover.layer;
+    layerEdit((d, g) => setLiveSettings(d, g, layer, change));
+  }
+  function addLiveHere(from) {
+    const graph = shownGraph(), below = layerById(graph, from?.layer), at = below ? graph.layers.indexOf(below) + 1 : graph.layers.length, draft = liveDraft;
+    closePopover();
+    if (!draft) return;
+    layerEdit((d, g) => addLiveLayer(d, g, {graph: draft.graph, at, state: draft.state, rate: draft.rate, urgency: draft.urgency, loop: draft.loop}), {select: true});
+  }
   // Clip settings… (6.6, Retime clip): how the clip plays its edge here, as
   // a loop, once then empty, once then hold or ping-pong, at 0.25 to 4 times
   // its speed, from a step of its own. Each change is one undo step and the
@@ -635,10 +703,20 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     const titles = {loop: 'Again and again', once: 'Once, then nothing until the edge ends', hold: 'Once, then its last step until the edge ends', 'ping-pong': 'Forwards, then backwards, and again'};
     return `<p class="anim-popover-note">${text(layerLabel(graph, layer))} plays ${text(child.name)} › ${text(clipEdgeLabel(child, played))} (${played.steps} ${played.steps === 1 ? 'step' : 'steps'}) on this edge:</p>
       <div class="anim-popover-row" role="group" aria-label="Mode">${CLIP_MODES.map(mode => choice('clip-mode', mode, timing.mode === mode, CLIP_MODE_NAMES[mode], null, titles[mode])).join('')}</div>
-      <div class="anim-popover-row">
+      <div class="anim-popover-row" data-clip-fields>
         <label class="anim-clip-field" title="Child steps per step: 2 plays it twice as fast, 0.5 half as fast">Speed ×<input type="number" data-clip-rate data-focus="clip-rate" min="${CLIP_RATE.min}" max="${CLIP_RATE.max}" step="${CLIP_RATE.step}" value="${timing.rate}" inputmode="decimal" aria-label="Speed" ${can}></label>
         <label class="anim-clip-field" title="The step of ${text(clipEdgeLabel(child, played))} it starts at">Start at<input type="number" data-clip-start data-focus="clip-start" min="1" max="${played.steps}" step="1" value="${timing.start + 1}" inputmode="numeric" aria-label="Start step" ${can}></label>
-      </div>`;
+      </div>
+      ${playLiveItem(d, graph, layer)}`;
+  }
+  // Play as live subgraph (6.7), in Clip settings… (the clip's layer menu
+  // has no room left in landscape): refused by R4, with the reason written
+  // under it, as a touch screen shows no title.
+  function playLiveItem(d, graph, layer) {
+    let refused = editable() ? null : 'The animation cannot be changed now';
+    if (!refused) try { playAsLive(d, graphIdOf(d, graph), layer.id, activeEdge().id); } catch (error) { refused = error.message; }
+    return `<button role="menuitem" class="anim-popover-action" data-layer-play-live title="${text(refused ?? 'Run the subgraph\'s own states instead: it keeps playing across this graph\'s edges and is asked for a state')}" ${refused ? 'disabled' : ''}>Play as live subgraph</button>
+      ${refused ? `<p class="anim-popover-note" data-play-live-refusal>${text(refused)}</p>` : ''}`;
   }
   function clipSettings(change) {
     const edge = activeEdge(), layer = popover?.layer;
@@ -702,13 +780,14 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
       <button class="anim-popover-action" data-repeat-run title="One undo step">Repeat ${steps(start, end)} over ${steps(end + 1, until)}</button>`;
   }
   // The popovers that edit the document.
-  const EDITS = ['cel', 'use', 'repeat', 'key', 'insert', 'clip'];
-  function openPopover(kind, {x = 0, y = 0, anchor = null, layer = null, step = null} = {}) {
+  const EDITS = ['cel', 'use', 'repeat', 'key', 'insert', 'clip', 'live'];
+  function openPopover(kind, {x = 0, y = 0, anchor = null, layer = null, step = null, mode = null} = {}) {
     if (!activeEdge() || (EDITS.includes(kind) && !editable())) return;
     // The layer menu's header or button closes the menu it opened.
     if (kind === 'layer' && popover?.kind === 'layer' && popover.layer === layer) { closePopover();return; }
     stop();
-    popover = {kind, x, y, anchor, layer, step};
+    popover = {kind, x, y, anchor, layer, step, mode};
+    if (kind === 'live' && mode === 'add') liveDraft = null;
     renderPopover();
     renderBar();
   }
@@ -727,7 +806,7 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     const {kind} = popover;
     pop.hidden = false;pop.dataset.kind = kind;
     pop.setAttribute('role', kind === 'cel' || kind === 'key' ? 'menu' : 'group');
-    pop.setAttribute('aria-label', {cel: 'Cel menu', use: 'Use drawing', repeat: 'Repeat', onion: 'Onion skin settings', more: 'More', light: 'Light table', layer: 'Layer menu', key: 'Key menu', insert: 'Insert animation', clip: 'Clip settings'}[kind]);
+    pop.setAttribute('aria-label', {cel: 'Cel menu', use: 'Use drawing', repeat: 'Repeat', onion: 'Onion skin settings', more: 'More', light: 'Light table', layer: 'Layer menu', key: 'Key menu', insert: 'Insert animation', clip: 'Clip settings', live: 'Live subgraph'}[kind]);
     pop.innerHTML = popoverContent(kind);
     showRefusal();
     if (kind === 'use') for (const canvas of pop.querySelectorAll('[data-use-thumb]')) copyThumbnail(canvas, sheet.thumbnail(Number(canvas.dataset.useThumb)));
@@ -845,7 +924,10 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     else if (is('[data-parent-context]')) session.setParentShown(!session.parentShown);
     else if (is('[data-add-layer]')) { if (popover?.kind === 'more') closePopover();addDrawingLayer(); }
     else if (is('[data-clear-cels]')) clearSelected();
-    else if (is('[data-layer-shown],[data-layer-locked],[data-layer-guide],[data-layer-hide],[data-layer-up],[data-layer-down],[data-layer-duplicate],[data-layer-delete],[data-layer-simplify],[data-layer-bake],[data-layer-make-subgraph],[data-layer-enter],[data-layer-clip-timing]')) layerAction(button, from);
+    else if (is('[data-layer-shown],[data-layer-locked],[data-layer-guide],[data-layer-hide],[data-layer-up],[data-layer-down],[data-layer-duplicate],[data-layer-delete],[data-layer-simplify],[data-layer-bake],[data-layer-make-subgraph],[data-layer-enter],[data-layer-clip-timing],[data-layer-play-live],[data-layer-live-settings],[data-layer-add-live]')) layerAction(button, from);
+    else if (is('[data-live-loop]')) liveChange({loop: button.getAttribute('aria-pressed') !== 'true'});
+    else if (is('[data-live-restart]') && from?.layer !== undefined) { const edge = activeEdge(), id = from.layer;layerEdit(d => setLiveRestart(d, edge.id, id, button.getAttribute('aria-pressed') !== 'true')); }
+    else if (is('[data-live-add]')) addLiveHere(from);
     else if (is('[data-clip-mode]')) clipSettings({mode: button.dataset.clipMode});
     else if (is('[data-layer-insert]')) openPopover('insert', {x: from?.x, y: from?.y, layer: from?.layer});
     else if (is('[data-insert-animation]')) insertChosen(button.dataset.insertAnimation, from);
@@ -898,6 +980,9 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
     else if (is('[data-layer-make-subgraph]')) layerEdit((doc, g) => makeSubgraph(doc, g, subgraphLayers(id)), {select: true});
     else if (is('[data-layer-enter]')) session.enterClip?.(id);
     else if (is('[data-layer-clip-timing]')) openPopover('clip', {x: from.x, y: from.y, layer: id});
+    else if (is('[data-layer-play-live]')) layerEdit((doc, g) => playAsLive(doc, g, id, edge.id));
+    else if (is('[data-layer-live-settings]')) openPopover('live', {x: from.x, y: from.y, layer: id, mode: 'settings'});
+    else if (is('[data-layer-add-live]')) openPopover('live', {x: from.x, y: from.y, layer: id, mode: 'add'});
     else {
       layerEdit((doc, g) => moveLayer(doc, g, id, index + (is('[data-layer-up]') ? 1 : -1)));
       openPopover('layer', {x: from.x, y: from.y, layer: id});
@@ -937,6 +1022,14 @@ export function createAnimationTimeline({parent, session, storage = null, onGhos
       layerEdit(d => setClipEdge(d, edge.id, id, input.value === '' ? null : Number(input.value)));
     }
     else if (input.matches('[data-clip-rate]') && popover?.kind === 'clip') clipSettings({rate: Number(input.value)});
+    else if (input.matches('[data-live-key]') && popover?.kind === 'layer' && input.value !== '') {
+      const id = popover.layer, edge = activeEdge(), step = frame().index, value = Number(input.value);
+      layerEdit(d => setKeyValue(d, edge.id, id, 'state', step, value));
+    }
+    else if (input.matches('[data-live-graph]')) liveChange({graph: Number(input.value)});
+    else if (input.matches('[data-live-state]')) liveChange({state: input.value === '' ? null : Number(input.value)});
+    else if (input.matches('[data-live-rate]') && input.value !== '') liveChange({rate: Math.max(LIVE_RATE.min, Math.min(LIVE_RATE.max, Number(input.value)))});
+    else if (input.matches('[data-live-urgency]') && input.value !== '') liveChange({urgency: Math.max(0, Math.min(1, Number(input.value)))});
     else if (input.matches('[data-clip-start]') && popover?.kind === 'clip') clipSettings({start: Math.round(Number(input.value)) - 1});
     else if (input.matches('[data-layer-parent]') && popover?.kind === 'layer') {
       const id = popover.layer;
